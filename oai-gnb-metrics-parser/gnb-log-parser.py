@@ -194,7 +194,7 @@ def parse_logs():
                         get_or_create_metric("oai_gnb_mac_ulsch_errors", "ULSCH Errors", UE_LABELS).labels(**current_ue).set(int(match.group(2)))
                         get_or_create_metric("oai_gnb_mac_ulsch_dtx", "ULSCH DTX", UE_LABELS).labels(**current_ue).set(int(match.group(3)))
                         get_or_create_metric("oai_gnb_mac_ul_bler", "ULSCH BLER", UE_LABELS).labels(**current_ue).set(float(match.group(4)))
-                        get_or_create_metric("oai_gnb_mac_ul_mcs_index", "ULSCH MCS index in parentheses", UE_LABELS).labels(**current_ue).set(int(match.group(5)))
+                        get_or_create_metric("oai_gnb_mac_ul_mcs_index", "ULSCH MCS table of the UE's BWP (the number in parentheses before the MCS), not an MCS index", UE_LABELS).labels(**current_ue).set(int(match.group(5)))
                         get_or_create_metric("oai_gnb_mac_ul_mcs", "ULSCH MCS value", UE_LABELS).labels(**current_ue).set(int(match.group(6)))
                         get_or_create_metric("oai_gnb_mac_qm", "Modulation Order Qm", UE_LABELS).labels(**current_ue).set(int(match.group(7)))
                         get_or_create_metric("oai_gnb_mac_delta_mcs", "Delta MCS dB", UE_LABELS).labels(**current_ue).set(float(match.group(8)))

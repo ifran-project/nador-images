@@ -40,6 +40,9 @@ Checked against the stats writers of OAI 2026.w42 (`dump_mac_stats`,
   too. Both are read; before, such a UE's header line was not matched, and its
   DLSCH, ULSCH and LCID lines were counted under the previous UE. A UE header
   the parser still cannot read now skips that UE, with a warning.
+- **ULSCH MCS table** (`oai_gnb_mac_ul_mcs_index`): OAI prints `MCS (<table>) <mcs>`, and this metric is the
+  number in parentheses, the MCS table of the UE's uplink BWP, not an MCS index (`oai_gnb_mac_ul_mcs` is the MCS).
+  Its name is kept; its help text now says so.
 - **HARQ rounds**: OAI prints one count per HARQ round, as many as
   `dl_harq_round_max` / `ul_harq_round_max` (4 by default). They are exported
   as `oai_gnb_mac_dlsch_rounds` and `oai_gnb_mac_ulsch_rounds` with a `round`
