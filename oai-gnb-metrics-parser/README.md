@@ -2,10 +2,10 @@
 
 The OAI gNB metrics parser, built, tested and published like the other images
 (`images.json`, `images.yml`): `ghcr.io/ifran-project/oai-gnb-metrics-parser`,
-tagged with its version and with `sha-<commit>`, and pinned in NADOR's
+tagged with the commit it was built from (`sha-<commit>`), and pinned in NADOR's
 `images.json` (`oai_gnb_metrics_parser`) by the update pull requests. Earlier
-releases, built by a workflow of their own, are tagged with the OAI release
-they read (`2026.w38`, `2026.w46`) and stay published. Mount the OAI gNB log
+releases are tagged with the OAI release they read (`2026.w38`, `2026.w46`) or
+with their version (`2026w48`) and stay published. Mount the OAI gNB log
 directory at `/oai-gnb-logs`; the parser exposes Prometheus metrics at
 `http://<host>:9090/metrics`.
 

@@ -15,7 +15,7 @@ def apply_records(manifest: dict, records: list[dict], images: dict) -> str:
         component = record["component"]
         key = images[component]["monitoring_target"]
         sha = record["source_commit"]
-        reference = images[component]["ghcr_image"].rsplit(":", 1)[0] + ":sha-" + sha
+        reference = images[component]["ghcr_repository"] + ":sha-" + sha
         if reference not in record["tags"]:
             raise ValueError(f"Missing commit-tagged publication for {component}")
         # A component published for the first time adds its image; the pull request is reviewed before it lands.

@@ -4,108 +4,163 @@
     "dockerfile": "controller/Dockerfile",
     "context": ".",
     "platform": "linux/amd64",
-    "current_version": "multi-upf",
-    "version_record": "versions/external-controller/multi-upf.json",
-    "ghcr_image": "ghcr.io/ifran-project/nador-controller:multi-upf",
+    "ghcr_repository": "ghcr.io/ifran-project/nador-controller",
+    "sources": [
+      "controller/Dockerfile",
+      "controller/external_controller.py",
+      "controller/probe_control.py",
+      "controller/probe_api.py",
+      "controller/ue_inventory.py",
+      "common/tunnel_identity.py"
+    ],
     "monitoring_target": "controller"
   },
   "n3-oneway": {
     "dockerfile": "n3-oneway/Dockerfile",
     "context": ".",
     "platform": "linux/amd64",
-    "current_version": "multi-anchor",
-    "version_record": "versions/n3-oneway/multi-anchor.json",
-    "ghcr_image": "ghcr.io/ifran-project/nador-n3-oneway:multi-anchor",
+    "ghcr_repository": "ghcr.io/ifran-project/nador-n3-oneway",
+    "sources": [
+      "n3-oneway/Dockerfile",
+      "n3-oneway/observer.bpf.c",
+      "n3-oneway/observer.c",
+      "n3-oneway/observer.h",
+      "n3-oneway/oneway.py",
+      "n3-oneway/upf_transit.py",
+      "common/target_process.py"
+    ],
     "monitoring_target": "one_way_probe"
   },
   "throughput-probe": {
     "dockerfile": "throughput-probe/Dockerfile",
     "context": ".",
     "platform": "linux/amd64",
-    "current_version": "external",
-    "version_record": "versions/throughput-probe/external.json",
-    "ghcr_image": "ghcr.io/ifran-project/nador-throughput-probe:external",
+    "ghcr_repository": "ghcr.io/ifran-project/nador-throughput-probe",
+    "sources": [
+      "throughput-probe/Dockerfile",
+      "throughput-probe/Makefile",
+      "throughput-probe/entrypoint-throughput.sh",
+      "throughput-probe/exporter.py",
+      "throughput-probe/gtp_packet.h",
+      "throughput-probe/gtp_throughput.bpf.c",
+      "throughput-probe/gtp_throughput_user.c",
+      "common/target_process.py",
+      "common/tunnel_identity.py"
+    ],
     "monitoring_target": "throughput_probe"
   },
   "user-plane-path": {
     "dockerfile": "user-plane-path/Dockerfile",
     "context": ".",
     "platform": "linux/amd64",
-    "current_version": "external",
-    "version_record": "versions/user-plane-path/external.json",
-    "ghcr_image": "ghcr.io/ifran-project/nador-user-plane-path:external",
+    "ghcr_repository": "ghcr.io/ifran-project/nador-user-plane-path",
+    "sources": [
+      "user-plane-path/Dockerfile",
+      "user-plane-path/probe.py",
+      "common/target_process.py"
+    ],
     "monitoring_target": "path_probe"
   },
   "latency-probe": {
     "dockerfile": "latency-probe/Dockerfile",
     "context": ".",
     "platform": "linux/amd64",
-    "current_version": "2026w45",
-    "version_record": "versions/latency-probe/2026w45.json",
-    "ghcr_image": "ghcr.io/ifran-project/ebpf-latency-probe:2026w45",
+    "ghcr_repository": "ghcr.io/ifran-project/ebpf-latency-probe",
+    "sources": [
+      "latency-probe/Dockerfile",
+      "latency-probe/Makefile",
+      "latency-probe/entrypoint-latency.sh",
+      "latency-probe/exporter.py",
+      "latency-probe/gtp_latency.bpf.c",
+      "latency-probe/gtp_latency.h",
+      "latency-probe/gtp_latency_user.c",
+      "latency-probe/latency_socket_server.py",
+      "common/tunnel_identity.py"
+    ],
     "monitoring_target": "rtt_probe"
   },
   "ue-mapper": {
     "dockerfile": "ue-mapper/Dockerfile",
     "context": ".",
     "platform": "linux/amd64",
-    "current_version": "2026w43",
-    "version_record": "versions/ue-mapper/2026w43.json",
-    "ghcr_image": "ghcr.io/ifran-project/ue_mapper_api:2026w43",
+    "ghcr_repository": "ghcr.io/ifran-project/ue_mapper_api",
+    "sources": [
+      "ue-mapper/Dockerfile",
+      "ue-mapper/ue_mapper_api.py",
+      "common/tunnel_identity.py"
+    ],
     "monitoring_target": "ue_mapper"
   },
   "amf-sniffer": {
     "dockerfile": "amf-sniffer/Dockerfile",
     "context": ".",
     "platform": "linux/amd64",
-    "current_version": "2026w43",
-    "version_record": "versions/amf-sniffer/2026w43.json",
-    "ghcr_image": "ghcr.io/ifran-project/amf-sniffer:2026w43",
+    "ghcr_repository": "ghcr.io/ifran-project/amf-sniffer",
+    "sources": [
+      "amf-sniffer/Dockerfile",
+      "amf-sniffer/amf_sniffer.py",
+      "common/tunnel_identity.py"
+    ],
     "monitoring_target": "amf_sniffer"
   },
   "smf-sniffer": {
     "dockerfile": "smf-sniffer/Dockerfile",
     "context": ".",
     "platform": "linux/amd64",
-    "current_version": "2026w43",
-    "version_record": "versions/smf-sniffer/2026w43.json",
-    "ghcr_image": "ghcr.io/ifran-project/smf-sniffer:2026w43",
+    "ghcr_repository": "ghcr.io/ifran-project/smf-sniffer",
+    "sources": [
+      "smf-sniffer/Dockerfile",
+      "smf-sniffer/smf_sniffer.py",
+      "common/tunnel_identity.py"
+    ],
     "monitoring_target": "smf_sniffer"
   },
   "packet-pairer": {
     "dockerfile": "packet-pairer/Dockerfile",
     "context": ".",
     "platform": "linux/amd64",
-    "current_version": "2026w43",
-    "version_record": "versions/packet-pairer/2026w43.json",
-    "ghcr_image": "ghcr.io/ifran-project/packet-pairer:2026w43",
+    "ghcr_repository": "ghcr.io/ifran-project/packet-pairer",
+    "sources": [
+      "packet-pairer/Dockerfile",
+      "packet-pairer/entrypoint-same-packet-pairer.sh",
+      "packet-pairer/same_packet_pairer.py",
+      "common/tunnel_identity.py"
+    ],
     "monitoring_target": "packet_pairer"
   },
   "kpi-calculator-oai": {
     "dockerfile": "kpi-calculator-oai/Dockerfile",
     "context": "kpi-calculator-oai",
     "platform": "linux/amd64",
-    "current_version": "2026w43-radio-scoped",
-    "version_record": "versions/kpi-calculator-oai/2026w43-radio-scoped.json",
-    "ghcr_image": "ghcr.io/ifran-project/kpi-calculator-oai:2026w43-radio-scoped",
+    "ghcr_repository": "ghcr.io/ifran-project/kpi-calculator-oai",
+    "sources": [
+      "kpi-calculator-oai/Dockerfile",
+      "kpi-calculator-oai/kpi_calculator.py"
+    ],
     "monitoring_target": "kpi_calculator_oai"
   },
   "rnti-mapper": {
     "dockerfile": "rnti-mapper/Dockerfile",
     "context": "rnti-mapper",
     "platform": "linux/amd64",
-    "current_version": "2026w48",
-    "version_record": "versions/rnti-mapper/2026w48.json",
-    "ghcr_image": "ghcr.io/ifran-project/nador-rnti-mapper:2026w48",
+    "ghcr_repository": "ghcr.io/ifran-project/nador-rnti-mapper",
+    "sources": [
+      "rnti-mapper/Dockerfile",
+      "rnti-mapper/run.sh",
+      "rnti-mapper/join.awk"
+    ],
     "monitoring_target": "rnti_mapper"
   },
   "oai-gnb-metrics-parser": {
     "dockerfile": "oai-gnb-metrics-parser/Dockerfile",
     "context": "oai-gnb-metrics-parser",
     "platform": "linux/amd64",
-    "current_version": "2026w48",
-    "version_record": "versions/oai-gnb-metrics-parser/2026w48.json",
-    "ghcr_image": "ghcr.io/ifran-project/oai-gnb-metrics-parser:2026w48",
+    "ghcr_repository": "ghcr.io/ifran-project/oai-gnb-metrics-parser",
+    "sources": [
+      "oai-gnb-metrics-parser/Dockerfile",
+      "oai-gnb-metrics-parser/requirements.txt",
+      "oai-gnb-metrics-parser/gnb-log-parser.py"
+    ],
     "monitoring_target": "oai_gnb_metrics_parser"
   }
 }
