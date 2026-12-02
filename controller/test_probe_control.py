@@ -50,6 +50,13 @@ class ProbeControlTests(unittest.TestCase):
             self.assertEqual(env["PACKET_PAIRING"], "1")
             self.assertEqual(env["PACKET_PAIRER_HOST"], "packet-pairer")
             self.assertEqual(env["PACKET_PAIRER_PORT"], "9201")
+            self.assertNotIn("MATCH_DEBUG", env)
+        settings["rtt"]["debug"] = True
+        pods = scoped_probe_pods(None, settings, {}, "owner", inventory)
+        self.assertNotIn("MATCH_DEBUG", [e["name"] for e in pods.pop("rtt-pairer")["spec"]["containers"][0]["env"]])
+        for pod in pods.values():
+            env = {entry["name"]: entry["value"] for entry in pod["spec"]["containers"][0]["env"]}
+            self.assertEqual(env["MATCH_DEBUG"], "1")
         change(settings, "rtt", {"enabled": False})
         self.assertEqual(scoped_probe_pods(None, settings, {}, "owner", inventory), {})
 
