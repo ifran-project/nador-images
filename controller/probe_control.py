@@ -247,6 +247,8 @@ def scoped_probe_pods(api, settings, targets, owner, inventory, kind="rtt"):
             continue
         if pairer_image:
             env.update(PACKET_PAIRER_HOST=PACKET_PAIRER_HOST, PACKET_PAIRER_PORT=PACKET_PAIRER_PORT)
+        if request.get("debug"):
+            env["MATCH_DEBUG"] = "1"
         result[key] = pod_spec(key, settings | {"image": request["image"]}, owner,
                                ["bash", "/app/external-rtt.sh", point["container_id"]],
                                target=point, metrics_port=9100, env=env, path="/latency")
