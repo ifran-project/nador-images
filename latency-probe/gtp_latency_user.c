@@ -80,6 +80,8 @@ struct tcp_corr_flow_t {
     struct tcp_corr_key_t key;
     __u64 last_seen_ns;
     __u32 next_slot;
+    __u32 highest_ack;
+    __u8 has_ack;
     struct tcp_rtt_variation_state rtt_variation;
     struct tcp_corr_sample_t samples[TCP_CORR_WINDOW];
 };
@@ -799,6 +801,21 @@ static void handle_tcp_observation_event(void *ctx, int cpu, void *data, __u32 s
             }
         }
 
+        /* Events reach user space through per-CPU buffers, so an ACK can come before the data it acknowledges.
+         * Such data is not stored: a later ACK would match it and report its age as a round-trip time. */
+        if (flow->has_ack && tcp_seq_gte_user(flow->highest_ack, evt->seq + evt->seq_advance)) {
+            if (debug_match_enabled) {
+                printf("[TCP-CORR] %s mode=%s action=late TEID 0x%08x %s:%u -> %s:%u "
+                       "flags=0x%02x seq=%u ack=%u expected=%u payload=%u\n",
+                       tcp_observation_name(evt->observation), latency_mode_name(evt->mode), evt->teid,
+                       src_ip, evt->src_port, dst_ip, evt->dst_port,
+                       evt->flags, evt->seq, evt->ack_seq, evt->seq + evt->seq_advance, evt->payload_len);
+                emit_debug_json(evt->teid, evt->mode, "tcp",
+                                evt->mode == LATENCY_MODE_CORE ? "core_late" : "ran_late");
+            }
+            return;
+        }
+
         int slot_index = -1;
         for (int i = 0; i < TCP_CORR_WINDOW; i++) {
             if (!flow->samples[i].active) {
@@ -868,6 +885,7 @@ static void handle_tcp_observation_event(void *ctx, int cpu, void *data, __u32 s
     int matched = 0;
     int best_index = -1;
 
+    /* The ACK retires every sample it covers and is matched to the newest of them. */
     for (int i = 0; i < TCP_CORR_WINDOW; i++) {
         struct tcp_corr_sample_t *sample = &flow->samples[i];
         struct tcp_corr_sample_t *best_sample;
@@ -876,6 +894,7 @@ static void handle_tcp_observation_event(void *ctx, int cpu, void *data, __u32 s
             continue;
         if (!tcp_seq_gte_user(evt->ack_seq, sample->expected_ack))
             continue;
+        sample->active = 0;
 
         if (best_index < 0) {
             best_index = i;
@@ -889,6 +908,14 @@ static void handle_tcp_observation_event(void *ctx, int cpu, void *data, __u32 s
             best_index = i;
         }
     }
+
+    if (!flow->has_ack || tcp_seq_gt_user(evt->ack_seq, flow->highest_ack)) {
+        flow->highest_ack = evt->ack_seq;
+        flow->has_ack = 1;
+    }
+    /* Data timestamped after its ACK gives no round-trip time. */
+    if (best_index >= 0 && flow->samples[best_index].timestamp_ns > evt->timestamp_ns)
+        best_index = -1;
 
     if (best_index >= 0) {
         struct tcp_corr_sample_t *sample = &flow->samples[best_index];
@@ -918,8 +945,6 @@ static void handle_tcp_observation_event(void *ctx, int cpu, void *data, __u32 s
             emit_debug_json(sample->teid, evt->mode, "tcp",
                             evt->mode == LATENCY_MODE_CORE ? "core_match" : "ran_match");
         }
-
-        sample->active = 0;
     }
 
     flow->last_seen_ns = evt->timestamp_ns;
