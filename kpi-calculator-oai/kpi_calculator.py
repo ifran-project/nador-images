@@ -11,6 +11,8 @@ from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 import os
 import logging
+import signal
+import sys
 import time
 import requests
 import prometheus_client as prom
@@ -199,6 +201,9 @@ def get_saturation_percentage_per_rnti():
     return saturation
 
 def main():
+    # As the container's PID 1, Python ignores SIGTERM unless it handles it: Kubernetes would kill the pod only at
+    # the end of its grace period (30 s).
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
     log.info("Starting Prometheus server on port {}".format(EXPORTER_PORT))
 
     if not MONARCH_THANOS_URL:

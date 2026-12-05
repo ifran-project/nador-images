@@ -3,6 +3,8 @@ from flask import Flask, Response, jsonify, request
 from prometheus_client import CONTENT_TYPE_LATEST, CollectorRegistry, Gauge, generate_latest
 import redis
 import os
+import signal
+import sys
 
 from mapper_coverage import MapperMetrics
 
@@ -311,4 +313,7 @@ def root():
 
 
 if __name__ == "__main__":
+    # As the container's PID 1, Python ignores SIGTERM unless it handles it: Kubernetes would kill the pod only at
+    # the end of its grace period (30 s).
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(0))
     app.run(host="0.0.0.0", port=8080)
