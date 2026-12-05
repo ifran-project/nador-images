@@ -52,6 +52,24 @@ class TcpPathMetrics(unittest.TestCase):
                 self.assertEqual(samples[0].labels["slice"], "01:000002")
                 self.assertEqual(samples[0].labels["direction"], "uplink")
 
+    def test_recovery_samples_stay_out_of_the_latency_metrics(self):
+        with patch.object(exporter, "TEID_UE_MAP", {}):
+            event = dict(teid="0x0000002c", outer_dst_ip="192.0.2.4", mode="core")
+            exporter.observe_latency_event(dict(event, kind="tcp_recovery", latency_ns=1553210710))
+            exporter.observe_latency_event(dict(event, kind="tcp_ack", latency_ns=500000))
+        recovery = exporter.tcp_recovery_delay_seconds.collect()[0].samples
+        total = next(sample for sample in recovery if sample.name.endswith("_sum"))
+        self.assertAlmostEqual(total.value, 1.55321071)
+        latency = [sample for sample in exporter.latency_observed_ns.collect()[0].samples
+                   if sample.name.endswith("_count") and sample.labels["teid"] == "0x0000002c"]
+        self.assertEqual([(sample.labels["kind"], sample.value) for sample in latency], [("tcp_ack", 1)])
+
+    def test_recovery_held_count_is_exported(self):
+        exporter.observe_tcp_corr_stats_event({"mode": "ran", "recovery_held_count": 2})
+        samples = exporter.tcp_recovery_held_total.collect()[0].samples
+        total = next(sample for sample in samples if sample.name.endswith("_total"))
+        self.assertEqual(total.value, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

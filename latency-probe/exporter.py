@@ -234,6 +234,19 @@ tcp_rtt_variation_seconds = Histogram(
     buckets=(.00001, .00005, .0001, .00025, .0005, .001, .0025, .005, .01, .025, .05, .1, .25, .5, 1),
 )
 
+tcp_recovery_delay_seconds = Histogram(
+    "gtp_tcp_recovery_delay_seconds",
+    "Time from TCP data to the ACK that a retransmission released (loss recovery seen at this anchor); not an RTT",
+    LABEL_NAMES,
+    buckets=(.01, .025, .05, .1, .25, .5, 1, 2.5, 5),
+)
+
+tcp_recovery_held_total = Counter(
+    "gtp_tcp_recovery_held_total",
+    "TCP ACKs released by a retransmission, which the userspace correlator does not report as RTT",
+    TCP_CORR_LABEL_NAMES,
+)
+
 
 def base_labels_for_event(evt):
     teid = normalize_teid(evt["teid"])
@@ -284,6 +297,10 @@ def normalize_debug_action(action):
 def observe_latency_event(evt):
     latency_value = int(evt["latency_ns"])
     labels = labels_for_event(evt)
+    if labels["kind"] == "tcp_recovery":
+        # Loss recovery, not a round-trip time: kept out of the latency metrics (tcp_recovery.h)
+        tcp_recovery_delay_seconds.labels(**labels).observe(latency_value / 1e9)
+        return
     label_tuple = tuple(labels[name] for name in LABEL_NAMES)
     latency_cache[label_tuple] = latency_value
     with latency_median_lock:
@@ -350,6 +367,7 @@ def observe_tcp_corr_stats_event(evt):
     ack_observed = int(evt.get("ack_observed_count", 0))
     rtt_emitted = int(evt.get("rtt_emitted_count", 0))
     ack_no_match = int(evt.get("ack_no_match_count", 0))
+    recovery_held = int(evt.get("recovery_held_count", 0))
     evicted_overwrite = int(evt.get("pending_evicted_overwrite_count", 0))
     evicted_ttl = int(evt.get("pending_evicted_ttl_count", 0))
     evicted_flow_reuse = int(evt.get("pending_evicted_flow_reuse_count", 0))
@@ -364,6 +382,8 @@ def observe_tcp_corr_stats_event(evt):
         tcp_rtt_emitted_total.labels(**labels).inc(rtt_emitted)
     if ack_no_match > 0:
         tcp_ack_no_match_total.labels(**labels).inc(ack_no_match)
+    if recovery_held > 0:
+        tcp_recovery_held_total.labels(**labels).inc(recovery_held)
 
     if evicted_overwrite > 0:
         tcp_pending_evicted_total.labels(**labels, reason="overwrite").inc(evicted_overwrite)

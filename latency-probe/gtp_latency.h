@@ -30,6 +30,7 @@ enum latency_mode_t {
 enum latency_kind_t {
     LATENCY_KIND_TCP_ACK   = 1,
     LATENCY_KIND_ICMP_ECHO = 2,
+    LATENCY_KIND_TCP_RECOVERY = 3, /* an ACK released by a retransmission (tcp_recovery.h) */
 };
 
 enum probe_role_t {
