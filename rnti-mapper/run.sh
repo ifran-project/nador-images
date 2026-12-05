@@ -17,6 +17,9 @@
 # The IPs of each RRC node pod (pod network and Multus networks) let join.awk use the inventory per RAN node.
 # Errors are printed to the container log when they change.
 set -u
+# As the container's PID 1, the shell ignores SIGTERM unless it traps it: Kubernetes would kill the pod only at the
+# end of its grace period (30 s). The sleep runs in the background so that the trap fires at once.
+trap 'exit 0' TERM INT
 # join.awk ships next to this script in the image; sources and ue_names come from the chart (/rnti-mapper)
 HERE=$(dirname "$0")
 D=/tmp/rnti-mapper
@@ -128,5 +131,6 @@ while true; do
 
   cmp -s "$D/err" "$D/err.last" 2> /dev/null || cat "$D/err"
   mv "$D/err" "$D/err.last"
-  sleep "${PERIOD}"
+  sleep "${PERIOD}" &
+  wait $!
 done
