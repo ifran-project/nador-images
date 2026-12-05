@@ -22,6 +22,7 @@
 #include "gtp_latency.h"
 #include "tcp_repeat.h"
 #include "tcp_rtt_variation.h"
+#include "tcp_recovery.h"
 
 static volatile sig_atomic_t exiting = 0;
 
@@ -83,6 +84,7 @@ struct tcp_corr_flow_t {
     __u32 highest_ack;
     __u8 has_ack;
     struct tcp_rtt_variation_state rtt_variation;
+    struct tcp_recovery recovery;
     struct tcp_corr_sample_t samples[TCP_CORR_WINDOW];
 };
 
@@ -99,6 +101,7 @@ struct tcp_corr_metric_totals_t {
     __u64 pending_evicted_flow_reuse;
     __u64 repeat_history_evicted;
     __u64 ack_no_match;
+    __u64 recovery_held; /* ACKs released by a retransmission: loss recovery, not reported as RTT */
 };
 
 static struct tcp_corr_metric_totals_t tcp_corr_metrics_core = {};
@@ -131,6 +134,8 @@ static const char *latency_kind_name(__u8 kind) {
             return "tcp_ack";
         case LATENCY_KIND_ICMP_ECHO:
             return "icmp_echo";
+        case LATENCY_KIND_TCP_RECOVERY:
+            return "tcp_recovery";
         default:
             return "unknown";
     }
@@ -614,6 +619,7 @@ static void emit_tcp_corr_stats_json(__u8 mode, const struct tcp_corr_metric_tot
     json_object_object_add(root, "pending_evicted_flow_reuse_count", json_object_new_int64((int64_t)metrics->pending_evicted_flow_reuse));
     json_object_object_add(root, "repeat_history_evicted_count", json_object_new_int64((int64_t)metrics->repeat_history_evicted));
     json_object_object_add(root, "ack_no_match_count", json_object_new_int64((int64_t)metrics->ack_no_match));
+    json_object_object_add(root, "recovery_held_count", json_object_new_int64((int64_t)metrics->recovery_held));
     send_json_to_exporter(root);
     json_object_put(root);
 }
@@ -647,7 +653,8 @@ static void flush_tcp_corr_metrics(int force) {
             !metrics->pending_evicted_ttl &&
             !metrics->pending_evicted_flow_reuse &&
             !metrics->repeat_history_evicted &&
-            !metrics->ack_no_match) {
+            !metrics->ack_no_match &&
+            !metrics->recovery_held) {
             continue;
         }
 
@@ -801,6 +808,9 @@ static void handle_tcp_observation_event(void *ctx, int cpu, void *data, __u32 s
             }
         }
 
+        if (evt->seq_advance)
+            tcp_recovery_on_data(&flow->recovery, evt->seq, evt->seq + evt->seq_advance, evt->timestamp_ns);
+
         /* Events reach user space through per-CPU buffers, so an ACK can come before the data it acknowledges.
          * Such data is not stored: a later ACK would match it and report its age as a round-trip time. */
         if (flow->has_ack && tcp_seq_gte_user(flow->highest_ack, evt->seq + evt->seq_advance)) {
@@ -917,6 +927,28 @@ static void handle_tcp_observation_event(void *ctx, int cpu, void *data, __u32 s
     if (best_index >= 0 && flow->samples[best_index].timestamp_ns > evt->timestamp_ns)
         best_index = -1;
 
+    /* An ACK released by a retransmission measures the loss recovery, not the path: no RTT sample. */
+    int held = 0;
+    if (best_index >= 0 && tcp_recovery_held(&flow->recovery, flow->samples[best_index].expected_ack,
+                                             flow->samples[best_index].timestamp_ns)) {
+        struct tcp_corr_sample_t *sample = &flow->samples[best_index];
+        held = 1;
+        if (metrics)
+            metrics->recovery_held++;
+        if (debug_match_enabled) {
+            printf("[TCP-CORR] %s mode=%s action=recovery TEID 0x%08x %s:%u -> %s:%u "
+                   "flags=0x%02x seq=%u ack=%u expected=%u payload=%u latency=%llu\n",
+                   tcp_observation_name(evt->observation), latency_mode_name(evt->mode), sample->teid,
+                   src_ip, evt->src_port, dst_ip, evt->dst_port,
+                   evt->flags, evt->seq, evt->ack_seq, sample->expected_ack, evt->payload_len,
+                   (unsigned long long)(evt->timestamp_ns - sample->timestamp_ns));
+            emit_debug_json(sample->teid, evt->mode, "tcp",
+                            evt->mode == LATENCY_MODE_CORE ? "core_recovery" : "ran_recovery");
+        }
+        best_index = -1;
+    }
+    tcp_recovery_on_ack(&flow->recovery, evt->ack_seq);
+
     if (best_index >= 0) {
         struct tcp_corr_sample_t *sample = &flow->samples[best_index];
         __u64 latency_ns = evt->timestamp_ns - sample->timestamp_ns;
@@ -949,7 +981,7 @@ static void handle_tcp_observation_event(void *ctx, int cpu, void *data, __u32 s
 
     flow->last_seen_ns = evt->timestamp_ns;
 
-    if (!matched && debug_match_enabled) {
+    if (!matched && !held && debug_match_enabled) {
         printf("[TCP-CORR] %s mode=%s action=miss TEID 0x%08x %s:%u -> %s:%u "
                "flags=0x%02x seq=%u ack=%u expected=0 payload=%u\n",
                tcp_observation_name(evt->observation), latency_mode_name(evt->mode), evt->teid,
@@ -958,7 +990,7 @@ static void handle_tcp_observation_event(void *ctx, int cpu, void *data, __u32 s
         emit_debug_json(evt->teid, evt->mode, "tcp",
                         evt->mode == LATENCY_MODE_CORE ? "core_miss" : "ran_miss");
     }
-    if (!matched && metrics)
+    if (!matched && !held && metrics)
         metrics->ack_no_match++;
 }
 

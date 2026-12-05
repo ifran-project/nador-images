@@ -10,6 +10,7 @@
 #include <bpf/bpf_endian.h>
 
 #include "gtp_latency.h"
+#include "tcp_recovery.h"
 
 #ifndef __always_inline
 #define __always_inline inline __attribute__((always_inline))
@@ -33,6 +34,14 @@ struct full_flow_id_t {
     __u16 src_port;
     __u16 dst_port;
     __u32 seq;
+} __attribute__((packed));
+
+/* A TCP flow in its data direction, for its loss recovery state (tcp_recovery.h). */
+struct tcp_flow_key_t {
+    __u32 src_ip;
+    __u32 dst_ip;
+    __u16 src_port;
+    __u16 dst_port;
 } __attribute__((packed));
 
 struct {
@@ -69,6 +78,20 @@ struct {
     __uint(value_size, sizeof(struct tcp_tracking_t));
     __uint(max_entries, 2048);
 } ran_flow_ts_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(key_size, sizeof(struct tcp_flow_key_t));
+    __uint(value_size, sizeof(struct tcp_recovery));
+    __uint(max_entries, 1024);
+} core_flow_recovery_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(key_size, sizeof(struct tcp_flow_key_t));
+    __uint(value_size, sizeof(struct tcp_recovery));
+    __uint(max_entries, 1024);
+} ran_flow_recovery_map SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
@@ -132,6 +155,17 @@ struct {
     __uint(value_size, sizeof(struct latency_config_t));
     __uint(max_entries, 1);
 } latency_config_map SEC(".maps");
+
+/* The loss recovery state of a flow, created on its first data. */
+static __always_inline struct tcp_recovery *tcp_recovery_state(void *map, const struct tcp_flow_key_t *key)
+{
+    struct tcp_recovery *recovery = bpf_map_lookup_elem(map, key);
+    if (recovery)
+        return recovery;
+    struct tcp_recovery fresh = {};
+    bpf_map_update_elem(map, key, &fresh, BPF_NOEXIST);
+    return bpf_map_lookup_elem(map, key);
+}
 
 static __always_inline __u8 get_latency_mode(void)
 {
@@ -519,6 +553,11 @@ static __noinline void parse_inner_ipv4_flow(
                     track.expected_ack = fid.seq;
 
                     bpf_map_update_elem(&core_flow_ts_map, &fid, &track, BPF_ANY);
+
+                    struct tcp_flow_key_t key = {fid.src_ip, fid.dst_ip, fid.src_port, fid.dst_port};
+                    struct tcp_recovery *recovery = tcp_recovery_state(&core_flow_recovery_map, &key);
+                    if (recovery)
+                        tcp_recovery_on_data(recovery, seq, fid.seq, track.timestamp_ns);
                 }
 
                 if (logical_downlink && ack_flag) {
@@ -531,9 +570,17 @@ static __noinline void parse_inner_ipv4_flow(
                     reverse_fid.dst_port = evt.src_port;
                     reverse_fid.seq = ack_seq;
 
+                    struct tcp_flow_key_t reverse_key = {
+                        reverse_fid.src_ip, reverse_fid.dst_ip, reverse_fid.src_port, reverse_fid.dst_port};
+                    struct tcp_recovery *recovery = bpf_map_lookup_elem(&core_flow_recovery_map, &reverse_key);
+
                     track = bpf_map_lookup_elem(&core_flow_ts_map, &reverse_fid);
                     if (track) {
                         __u64 now = bpf_ktime_get_ns();
+                        /* An ACK released by a retransmission measures the loss recovery, not the path. */
+                        __u8 kind = recovery && tcp_recovery_held(recovery, track->expected_ack, track->timestamp_ns)
+                                        ? LATENCY_KIND_TCP_RECOVERY
+                                        : LATENCY_KIND_TCP_ACK;
 
                         emit_latency_event(
                             skb,
@@ -542,9 +589,11 @@ static __noinline void parse_inner_ipv4_flow(
                             track->timestamp_ns,
                             now,
                             LATENCY_MODE_CORE,
-                            LATENCY_KIND_TCP_ACK);
+                            kind);
                         bpf_map_delete_elem(&core_flow_ts_map, &reverse_fid);
                     }
+                    if (recovery)
+                        tcp_recovery_on_ack(recovery, ack_seq);
                 }
             }
 
@@ -563,6 +612,11 @@ static __noinline void parse_inner_ipv4_flow(
                     track.expected_ack = fid.seq;
 
                     bpf_map_update_elem(&ran_flow_ts_map, &fid, &track, BPF_ANY);
+
+                    struct tcp_flow_key_t key = {fid.src_ip, fid.dst_ip, fid.src_port, fid.dst_port};
+                    struct tcp_recovery *recovery = tcp_recovery_state(&ran_flow_recovery_map, &key);
+                    if (recovery)
+                        tcp_recovery_on_data(recovery, seq, fid.seq, track.timestamp_ns);
                 }
 
                 if (logical_uplink && ack_flag) {
@@ -575,9 +629,17 @@ static __noinline void parse_inner_ipv4_flow(
                     reverse_fid.dst_port = evt.src_port;
                     reverse_fid.seq = ack_seq;
 
+                    struct tcp_flow_key_t reverse_key = {
+                        reverse_fid.src_ip, reverse_fid.dst_ip, reverse_fid.src_port, reverse_fid.dst_port};
+                    struct tcp_recovery *recovery = bpf_map_lookup_elem(&ran_flow_recovery_map, &reverse_key);
+
                     track = bpf_map_lookup_elem(&ran_flow_ts_map, &reverse_fid);
                     if (track) {
                         __u64 now = bpf_ktime_get_ns();
+                        /* An ACK released by a retransmission measures the loss recovery, not the path. */
+                        __u8 kind = recovery && tcp_recovery_held(recovery, track->expected_ack, track->timestamp_ns)
+                                        ? LATENCY_KIND_TCP_RECOVERY
+                                        : LATENCY_KIND_TCP_ACK;
 
                         emit_latency_event(
                             skb,
@@ -586,9 +648,11 @@ static __noinline void parse_inner_ipv4_flow(
                             track->timestamp_ns,
                             now,
                             LATENCY_MODE_RAN,
-                            LATENCY_KIND_TCP_ACK);
+                            kind);
                         bpf_map_delete_elem(&ran_flow_ts_map, &reverse_fid);
                     }
+                    if (recovery)
+                        tcp_recovery_on_ack(recovery, ack_seq);
                 }
             }
 
