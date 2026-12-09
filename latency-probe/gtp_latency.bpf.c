@@ -44,6 +44,15 @@ struct tcp_flow_key_t {
     __u16 dst_port;
 } __attribute__((packed));
 
+/* TCP matching. Default: one entry per data segment, keyed by its expected ACK, closed only by an ACK equal to it.
+ * REVISED_PROBE: one armed segment per flow, closed by any ACK at or beyond it, so cumulative and delayed ACKs give
+ * samples and leave no entries behind; the next data segment arms the flow again. */
+#ifdef REVISED_PROBE
+typedef struct tcp_flow_key_t track_key_t;
+#else
+typedef struct full_flow_id_t track_key_t;
+#endif
+
 struct {
     __uint(type, BPF_MAP_TYPE_HASH);
     __uint(key_size, sizeof(__u32));    // TEID
@@ -67,14 +76,14 @@ struct {
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __uint(key_size, sizeof(struct full_flow_id_t));
+    __uint(key_size, sizeof(track_key_t));
     __uint(value_size, sizeof(struct tcp_tracking_t));
     __uint(max_entries, 2048);
 } core_flow_ts_map SEC(".maps");
 
 struct {
     __uint(type, BPF_MAP_TYPE_LRU_HASH);
-    __uint(key_size, sizeof(struct full_flow_id_t));
+    __uint(key_size, sizeof(track_key_t));
     __uint(value_size, sizeof(struct tcp_tracking_t));
     __uint(max_entries, 2048);
 } ran_flow_ts_map SEC(".maps");
@@ -121,12 +130,37 @@ struct {
     __uint(max_entries, 128);
 } teid_events SEC(".maps");
 
+#ifdef REVISED_PROBE
+/* One ring buffer for every CPU (bytes, a power of two pages); a full buffer is counted, not silent. */
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 1 << 20);
+} latency_events SEC(".maps");
+
+/* Per-CPU counters of the TCP matcher and the ring buffer (MATCH_STAT_*). */
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(key_size, sizeof(__u32));
+    __uint(value_size, sizeof(__u64));
+    __uint(max_entries, MATCH_STAT_COUNT);
+} match_stats SEC(".maps");
+
+static __always_inline void count_stat(__u32 index)
+{
+    __u64 *value = bpf_map_lookup_elem(&match_stats, &index);
+    if (value)
+        (*value)++;
+}
+#else
 struct {
     __uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
     __uint(key_size, sizeof(__u32));
     __uint(value_size, sizeof(__u32));
     __uint(max_entries, 128);
 } latency_events SEC(".maps");
+
+static __always_inline void count_stat(__u32 index) { (void)index; }
+#endif
 
 struct {
     __uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
@@ -240,7 +274,12 @@ static __always_inline void emit_latency_event(
     latency_evt.mode = mode;
     latency_evt.kind = kind;
 
+#ifdef REVISED_PROBE
+    if (bpf_ringbuf_output(&latency_events, &latency_evt, sizeof(latency_evt), 0))
+        count_stat(MATCH_STAT_RINGBUF_FULL);
+#else
     bpf_perf_event_output(skb, &latency_events, BPF_F_CURRENT_CPU, &latency_evt, sizeof(latency_evt));
+#endif
 }
 
 static __always_inline void emit_tcp_observation_event(
@@ -311,6 +350,57 @@ static __always_inline void emit_icmp_debug_event(
     evt.action = action;
 
     bpf_perf_event_output(skb, &icmp_debug_events, BPF_F_CURRENT_CPU, &evt, sizeof(evt));
+}
+
+static __always_inline int tcp_seq_at_or_after(__u32 a, __u32 b)
+{
+    return (__s32)(a - b) >= 0;
+}
+
+/* A data segment ending at end_seq, seen at now: store it for matching and update its flow's recovery state. */
+static __always_inline void track_tcp_data(void *track_map, void *recovery_map, const struct tcp_flow_key_t *flow,
+                                           __u32 seq, __u32 end_seq, __u64 now)
+{
+    struct tcp_tracking_t track = {.timestamp_ns = now, .expected_ack = end_seq};
+#ifdef REVISED_PROBE
+    track_key_t key = *flow;
+    /* Arm the flow only when nothing is pending: the armed segment waits for its ACK. */
+    if (!bpf_map_update_elem(track_map, &key, &track, BPF_NOEXIST))
+        count_stat(MATCH_STAT_STORED);
+#else
+    track_key_t key = {flow->src_ip, flow->dst_ip, flow->src_port, flow->dst_port, end_seq};
+    bpf_map_update_elem(track_map, &key, &track, BPF_ANY);
+#endif
+    struct tcp_recovery *recovery = tcp_recovery_state(recovery_map, flow);
+    if (recovery)
+        tcp_recovery_on_data(recovery, seq, end_seq, now);
+}
+
+/* An ACK of flow (given in its data direction): emit the round-trip time of the segment it closes, if any. */
+static __always_inline void match_tcp_ack(struct __sk_buff *skb, __u32 teid, void *track_map, void *recovery_map,
+                                          const struct tcp_flow_key_t *flow, __u32 ack_seq, __u8 mode)
+{
+    struct tcp_recovery *recovery = bpf_map_lookup_elem(recovery_map, flow);
+#ifdef REVISED_PROBE
+    track_key_t key = *flow;
+#else
+    track_key_t key = {flow->src_ip, flow->dst_ip, flow->src_port, flow->dst_port, ack_seq};
+#endif
+    struct tcp_tracking_t *track = bpf_map_lookup_elem(track_map, &key);
+
+    if (track && tcp_seq_at_or_after(ack_seq, track->expected_ack)) {
+        __u64 now = bpf_ktime_get_ns();
+        /* An ACK released by a retransmission measures the loss recovery, not the path. */
+        __u8 kind = recovery && tcp_recovery_held(recovery, track->expected_ack, track->timestamp_ns)
+                        ? LATENCY_KIND_TCP_RECOVERY
+                        : LATENCY_KIND_TCP_ACK;
+
+        emit_latency_event(skb, teid, now - track->timestamp_ns, track->timestamp_ns, now, mode, kind);
+        bpf_map_delete_elem(track_map, &key);
+        count_stat(MATCH_STAT_MATCHED);
+    }
+    if (recovery)
+        tcp_recovery_on_ack(recovery, ack_seq);
 }
 
 static __always_inline int latency_tunnel_allowed(__be32 outer_dst_ip, __u32 teid)
@@ -540,119 +630,25 @@ static __noinline void parse_inner_ipv4_flow(
 
             if (mode_enabled(configured_mode, LATENCY_MODE_CORE)) {
                 if (logical_uplink && ack_flag && seq_advance > 0) {
-                    struct full_flow_id_t fid = {};
-                    struct tcp_tracking_t track = {};
-
-                    fid.src_ip = inner_iph.saddr;
-                    fid.dst_ip = inner_iph.daddr;
-                    fid.src_port = evt.src_port;
-                    fid.dst_port = evt.dst_port;
-                    fid.seq = seq + seq_advance;
-
-                    track.timestamp_ns = bpf_ktime_get_ns();
-                    track.expected_ack = fid.seq;
-
-                    bpf_map_update_elem(&core_flow_ts_map, &fid, &track, BPF_ANY);
-
-                    struct tcp_flow_key_t key = {fid.src_ip, fid.dst_ip, fid.src_port, fid.dst_port};
-                    struct tcp_recovery *recovery = tcp_recovery_state(&core_flow_recovery_map, &key);
-                    if (recovery)
-                        tcp_recovery_on_data(recovery, seq, fid.seq, track.timestamp_ns);
+                    struct tcp_flow_key_t flow = {inner_iph.saddr, inner_iph.daddr, evt.src_port, evt.dst_port};
+                    track_tcp_data(&core_flow_ts_map, &core_flow_recovery_map, &flow, seq, seq + seq_advance, bpf_ktime_get_ns());
                 }
 
                 if (logical_downlink && ack_flag) {
-                    struct full_flow_id_t reverse_fid = {};
-                    struct tcp_tracking_t *track;
-
-                    reverse_fid.src_ip = inner_iph.daddr;
-                    reverse_fid.dst_ip = inner_iph.saddr;
-                    reverse_fid.src_port = evt.dst_port;
-                    reverse_fid.dst_port = evt.src_port;
-                    reverse_fid.seq = ack_seq;
-
-                    struct tcp_flow_key_t reverse_key = {
-                        reverse_fid.src_ip, reverse_fid.dst_ip, reverse_fid.src_port, reverse_fid.dst_port};
-                    struct tcp_recovery *recovery = bpf_map_lookup_elem(&core_flow_recovery_map, &reverse_key);
-
-                    track = bpf_map_lookup_elem(&core_flow_ts_map, &reverse_fid);
-                    if (track) {
-                        __u64 now = bpf_ktime_get_ns();
-                        /* An ACK released by a retransmission measures the loss recovery, not the path. */
-                        __u8 kind = recovery && tcp_recovery_held(recovery, track->expected_ack, track->timestamp_ns)
-                                        ? LATENCY_KIND_TCP_RECOVERY
-                                        : LATENCY_KIND_TCP_ACK;
-
-                        emit_latency_event(
-                            skb,
-                            teid,
-                            now - track->timestamp_ns,
-                            track->timestamp_ns,
-                            now,
-                            LATENCY_MODE_CORE,
-                            kind);
-                        bpf_map_delete_elem(&core_flow_ts_map, &reverse_fid);
-                    }
-                    if (recovery)
-                        tcp_recovery_on_ack(recovery, ack_seq);
+                    struct tcp_flow_key_t flow = {inner_iph.daddr, inner_iph.saddr, evt.dst_port, evt.src_port};
+                    match_tcp_ack(skb, teid, &core_flow_ts_map, &core_flow_recovery_map, &flow, ack_seq, LATENCY_MODE_CORE);
                 }
             }
 
             if (mode_enabled(configured_mode, LATENCY_MODE_RAN)) {
                 if (logical_downlink && ack_flag && seq_advance > 0) {
-                    struct full_flow_id_t fid = {};
-                    struct tcp_tracking_t track = {};
-
-                    fid.src_ip = inner_iph.saddr;
-                    fid.dst_ip = inner_iph.daddr;
-                    fid.src_port = evt.src_port;
-                    fid.dst_port = evt.dst_port;
-                    fid.seq = seq + seq_advance;
-
-                    track.timestamp_ns = bpf_ktime_get_ns();
-                    track.expected_ack = fid.seq;
-
-                    bpf_map_update_elem(&ran_flow_ts_map, &fid, &track, BPF_ANY);
-
-                    struct tcp_flow_key_t key = {fid.src_ip, fid.dst_ip, fid.src_port, fid.dst_port};
-                    struct tcp_recovery *recovery = tcp_recovery_state(&ran_flow_recovery_map, &key);
-                    if (recovery)
-                        tcp_recovery_on_data(recovery, seq, fid.seq, track.timestamp_ns);
+                    struct tcp_flow_key_t flow = {inner_iph.saddr, inner_iph.daddr, evt.src_port, evt.dst_port};
+                    track_tcp_data(&ran_flow_ts_map, &ran_flow_recovery_map, &flow, seq, seq + seq_advance, bpf_ktime_get_ns());
                 }
 
                 if (logical_uplink && ack_flag) {
-                    struct full_flow_id_t reverse_fid = {};
-                    struct tcp_tracking_t *track;
-
-                    reverse_fid.src_ip = inner_iph.daddr;
-                    reverse_fid.dst_ip = inner_iph.saddr;
-                    reverse_fid.src_port = evt.dst_port;
-                    reverse_fid.dst_port = evt.src_port;
-                    reverse_fid.seq = ack_seq;
-
-                    struct tcp_flow_key_t reverse_key = {
-                        reverse_fid.src_ip, reverse_fid.dst_ip, reverse_fid.src_port, reverse_fid.dst_port};
-                    struct tcp_recovery *recovery = bpf_map_lookup_elem(&ran_flow_recovery_map, &reverse_key);
-
-                    track = bpf_map_lookup_elem(&ran_flow_ts_map, &reverse_fid);
-                    if (track) {
-                        __u64 now = bpf_ktime_get_ns();
-                        /* An ACK released by a retransmission measures the loss recovery, not the path. */
-                        __u8 kind = recovery && tcp_recovery_held(recovery, track->expected_ack, track->timestamp_ns)
-                                        ? LATENCY_KIND_TCP_RECOVERY
-                                        : LATENCY_KIND_TCP_ACK;
-
-                        emit_latency_event(
-                            skb,
-                            teid,
-                            now - track->timestamp_ns,
-                            track->timestamp_ns,
-                            now,
-                            LATENCY_MODE_RAN,
-                            kind);
-                        bpf_map_delete_elem(&ran_flow_ts_map, &reverse_fid);
-                    }
-                    if (recovery)
-                        tcp_recovery_on_ack(recovery, ack_seq);
+                    struct tcp_flow_key_t flow = {inner_iph.daddr, inner_iph.saddr, evt.dst_port, evt.src_port};
+                    match_tcp_ack(skb, teid, &ran_flow_ts_map, &ran_flow_recovery_map, &flow, ack_seq, LATENCY_MODE_RAN);
                 }
             }
 

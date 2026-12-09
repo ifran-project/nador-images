@@ -179,6 +179,13 @@ latency_lost_events_total = Counter(
     LOST_LABEL_NAMES,
 )
 
+# Revised probe only (REVISED_PROBE): its cumulative counters, sent once a second
+match_stats = Gauge(
+    "gtp_latency_match_stats",
+    "Revised probe: TCP segments stored and matched, ring-buffer refusals and exporter-socket drops since the start",
+    ["probe_role", "probe_pod", "probe_node", "probe_target", "stat"],
+)
+
 tcp_data_observed_total = Counter(
     "gtp_tcp_data_observed_total",
     "Total number of TCP data observations entering the userspace correlator",
@@ -318,6 +325,12 @@ def observe_debug_event(evt):
     latency_debug_events_total.labels(**labels).inc()
 
 
+def observe_match_stats(evt):
+    for stat in ("stored", "matched", "ringbuf_full", "exporter_socket_dropped"):
+        match_stats.labels(label_value(PROBE_ROLE), label_value(PROBE_POD), label_value(PROBE_NODE),
+                           label_value(PROBE_TARGET), stat).set(int(evt.get(stat, 0)))
+
+
 def observe_lost_event(evt):
     labels = {
         "probe_role": label_value(PROBE_ROLE),
@@ -428,6 +441,8 @@ def listen_on_socket():
                 observe_debug_event(evt)
             elif event_type == "latency_lost":
                 observe_lost_event(evt)
+            elif event_type == "match_stats":
+                observe_match_stats(evt)
             elif event_type == "tcp_corr_stats":
                 observe_tcp_corr_stats_event(evt)
             elif event_type == "tcp_path_signal":

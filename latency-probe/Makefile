@@ -12,6 +12,11 @@ HANDLE ?= 1
 CLANG = clang
 BPFCFLAGS = -O2 -g -target bpf
 USERCFLAGS = -O2 -g
+# make REVISED=1: the revised probe (per-flow TCP matching, ring buffer, one epoll; see gtp_latency.bpf.c)
+ifeq ($(REVISED),1)
+override BPFCFLAGS += -DREVISED_PROBE
+override USERCFLAGS += -DREVISED_PROBE
+endif
 
 INCLUDES = -I. -I./include -I/usr/include/bpf
 

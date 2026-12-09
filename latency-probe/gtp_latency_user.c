@@ -9,6 +9,8 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <stdint.h>
+#include <errno.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -527,6 +529,22 @@ static void add_common_event_fields(json_object *root, __u32 teid, __u8 mode) {
     json_object_object_add(root, "mode", json_object_new_string(latency_mode_name(mode)));
 }
 
+#ifdef REVISED_PROBE
+/* One socket for the whole run, never blocking: a record the exporter cannot take is counted, and the loader keeps
+ * draining the kernel buffers. */
+static __u64 exporter_socket_dropped = 0;
+
+static void send_json_to_exporter(json_object *root) {
+    static int sock = -1;
+    static struct sockaddr_un addr = {.sun_family = AF_UNIX, .sun_path = "/tmp/gtp_latency.sock"};
+    const char *payload = json_object_to_json_string(root);
+
+    if (sock < 0)
+        sock = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    if (sock < 0 || sendto(sock, payload, strlen(payload), 0, (struct sockaddr *)&addr, sizeof(addr)) < 0)
+        exporter_socket_dropped++;
+}
+#else
 static void send_json_to_exporter(json_object *root) {
     int sock = socket(AF_UNIX, SOCK_DGRAM, 0);
     if (sock >= 0) {
@@ -540,6 +558,7 @@ static void send_json_to_exporter(json_object *root) {
         close(sock);
     }
 }
+#endif
 
 static int init_packet_collector_socket(const char *host, const char *port) {
     struct addrinfo hints;
@@ -1148,6 +1167,73 @@ out:
     return result;
 }
 
+#ifdef REVISED_PROBE
+static int handle_latency_record(void *ctx, void *data, size_t size) {
+    handle_latency_event(ctx, 0, data, (__u32)size);
+    return 0;
+}
+
+/* The matcher's and the ring buffer's counters (sums over CPUs, since the start), and the exporter socket's drops. */
+static void emit_match_stats(void) {
+    int fd = bpf_map__fd(skel->maps.match_stats);
+    int cpus = libbpf_num_possible_cpus();
+    const char *names[MATCH_STAT_COUNT] = {"stored", "matched", "ringbuf_full"};
+    __u64 values[cpus > 0 ? cpus : 1];
+    json_object *root = json_object_new_object();
+
+    json_object_object_add(root, "event_type", json_object_new_string("match_stats"));
+    for (__u32 key = 0; key < MATCH_STAT_COUNT; key++) {
+        __u64 total = 0;
+        if (cpus > 0 && bpf_map_lookup_elem(fd, &key, values) == 0)
+            for (int cpu = 0; cpu < cpus; cpu++)
+                total += values[cpu];
+        json_object_object_add(root, names[key], json_object_new_int64((int64_t)total));
+    }
+    json_object_object_add(root, "exporter_socket_dropped", json_object_new_int64((int64_t)exporter_socket_dropped));
+    send_json_to_exporter(root);
+    json_object_put(root);
+}
+
+static int add_to_epoll(int epoll_fd, int fd, __u32 index) {
+    struct epoll_event event = {.events = EPOLLIN, .data.u32 = index};
+    return epoll_ctl(epoll_fd, EPOLL_CTL_ADD, fd, &event);
+}
+
+/* Waits on every buffer at once and drains only the ready ones; index 0 is the ring buffer, i + 1 perf buffer i. */
+static int run_revised_loop(struct ring_buffer *ring, struct perf_buffer **perf, int perf_count) {
+    int epoll_fd = epoll_create1(0);
+    struct epoll_event ready[8];
+    __u64 last_stats_ns = 0;
+
+    if (epoll_fd < 0 || add_to_epoll(epoll_fd, ring_buffer__epoll_fd(ring), 0))
+        return -1;
+    for (int i = 0; i < perf_count; i++)
+        if (perf[i] && add_to_epoll(epoll_fd, perf_buffer__epoll_fd(perf[i]), i + 1))
+            return -1;
+
+    while (!exiting) {
+        int count = epoll_wait(epoll_fd, ready, 8, poll_timeout_ms);
+        if (count < 0 && errno != EINTR)
+            break;
+        for (int i = 0; i < count; i++) {
+            __u32 index = ready[i].data.u32;
+            if (index == 0)
+                ring_buffer__consume(ring);
+            else
+                perf_buffer__consume(perf[index - 1]);
+        }
+        flush_tcp_corr_metrics(0);
+        if (monotonic_time_ns() - last_stats_ns >= 1000000000ULL) {
+            emit_match_stats();
+            last_stats_ns = monotonic_time_ns();
+        }
+    }
+    emit_match_stats();
+    close(epoll_fd);
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     iface = (argc > 1) ? argv[1] : "n3";
 
@@ -1360,9 +1446,15 @@ int main(int argc, char **argv) {
     }
 
     // Perf buffers
+#ifdef REVISED_PROBE
+    struct ring_buffer *ring_latency =
+        ring_buffer__new(bpf_map__fd(skel->maps.latency_events), handle_latency_record, NULL, NULL);
+    void *pb_latency = ring_latency;
+#else
     struct perf_buffer *pb_latency =
         perf_buffer__new(bpf_map__fd(skel->maps.latency_events), latency_perf_pages,
                          handle_latency_event, handle_lost_events, "latency", NULL);
+#endif
 
     struct perf_buffer *pb_teid =
         perf_buffer__new(bpf_map__fd(skel->maps.teid_events), 8,
@@ -1395,6 +1487,14 @@ int main(int argc, char **argv) {
            debug_match ? " with match debug" : "",
            packet_correlation ? " with same-packet RTT forwarding" : "");
 
+#ifdef REVISED_PROBE
+    struct perf_buffer *perf_buffers[] = {pb_teid, pb_flow, pb_tcp_observation, pb_icmp_debug};
+    if (run_revised_loop(ring_latency, perf_buffers, pb_icmp_debug ? 4 : 3)) {
+        fprintf(stderr, "Failed to wait on the event buffers\n");
+        cleanup();
+        return 1;
+    }
+#else
     while (!exiting) {
         perf_buffer__poll(pb_latency, poll_timeout_ms);
         perf_buffer__poll(pb_teid, poll_timeout_ms);
@@ -1404,6 +1504,7 @@ int main(int argc, char **argv) {
             perf_buffer__poll(pb_icmp_debug, poll_timeout_ms);
         flush_tcp_corr_metrics(0);
     }
+#endif
 
     flush_tcp_corr_metrics(1);
     cleanup();

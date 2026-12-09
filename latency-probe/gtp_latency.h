@@ -33,6 +33,15 @@ enum latency_kind_t {
     LATENCY_KIND_TCP_RECOVERY = 3, /* an ACK released by a retransmission (tcp_recovery.h) */
 };
 
+/* Counters of the revised probe (REVISED_PROBE): TCP segments stored for matching, matched by an ACK, and latency
+ * events refused by a full ring buffer. */
+enum match_stat_t {
+    MATCH_STAT_STORED = 0,
+    MATCH_STAT_MATCHED = 1,
+    MATCH_STAT_RINGBUF_FULL = 2,
+    MATCH_STAT_COUNT = 3,
+};
+
 enum probe_role_t {
     PROBE_ROLE_GNB = 1,
     PROBE_ROLE_UPF = 2,
