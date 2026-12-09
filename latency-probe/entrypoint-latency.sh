@@ -157,6 +157,12 @@ if [ -n "${TEIDS}" ]; then
   read -r -a TEID_ARGS <<< "${TEIDS}"
 fi
 
+# Optional probe settings, e.g. "--latency-perf-pages 64 --map-entries core_flow_ts_map=8192".
+SETTING_ARGS=()
+if [ -n "${PROBE_SETTINGS:-}" ]; then
+  read -r -a SETTING_ARGS <<< "${PROBE_SETTINGS}"
+fi
+
 /app/gtp_latency_user "${IFACE}" \
   --prio "${PRIO}" \
   --handle "${HANDLE}" \
@@ -164,6 +170,7 @@ fi
   --role "${PROBE_ROLE}" \
   "${DEBUG_ARGS[@]}" \
   "${PACKET_ARGS[@]}" \
+  "${SETTING_ARGS[@]}" \
   "${TEID_ARGS[@]}" &
 BPF_PID=$!
 

@@ -39,10 +39,31 @@ static const char *probe_target_name = NULL;
 
 #define MAX_SLICE_LABELS 2048
 #define MAX_SLICE_LABEL_LEN 32
-#define TCP_CORR_MAX_FLOWS 1024
-#define TCP_CORR_WINDOW 2048
-#define TCP_OBS_PERF_PAGES 256
-#define TCP_CORR_SAMPLE_TTL_NS 5000000000ULL
+#define MAX_MAP_SIZE_OPTIONS 16
+
+/* Probe settings, set from the command line; the defaults are the values the image always used. */
+static long tcp_corr_max_flows = 1024;
+static long tcp_corr_window = 2048;
+static long tcp_corr_sample_ttl_ms = 5000;
+static __u64 tcp_corr_sample_ttl_ns;
+static long latency_perf_pages = 8;
+static long tcp_obs_perf_pages = 256;
+static long poll_timeout_ms = 10;
+
+struct count_option_t {
+    const char *name;
+    long max;
+    long *value;
+};
+
+static struct count_option_t count_options[] = {
+    {"--latency-perf-pages", 1L << 16, &latency_perf_pages},
+    {"--tcp-obs-perf-pages", 1L << 16, &tcp_obs_perf_pages},
+    {"--poll-timeout-ms", 1000, &poll_timeout_ms},
+    {"--tcp-corr-window", 1L << 20, &tcp_corr_window},
+    {"--tcp-corr-flows", 1L << 16, &tcp_corr_max_flows},
+    {"--tcp-corr-ttl-ms", 3600000, &tcp_corr_sample_ttl_ms},
+};
 
 struct slice_label_entry_t {
     __u32 teid;
@@ -85,10 +106,10 @@ struct tcp_corr_flow_t {
     __u8 has_ack;
     struct tcp_rtt_variation_state rtt_variation;
     struct tcp_recovery recovery;
-    struct tcp_corr_sample_t samples[TCP_CORR_WINDOW];
+    struct tcp_corr_sample_t *samples; /* tcp_corr_window entries, kept when the flow is reset */
 };
 
-static struct tcp_corr_flow_t tcp_corr_flows[TCP_CORR_MAX_FLOWS];
+static struct tcp_corr_flow_t *tcp_corr_flows;
 static struct tcp_repeat_entry tcp_repeat_table[TCP_REPEAT_SLOTS];
 static __u64 tcp_corr_last_flush_ns = 0;
 
@@ -314,11 +335,11 @@ static int tcp_corr_key_equal(const struct tcp_corr_key_t *a, const struct tcp_c
 static void expire_tcp_corr_samples(struct tcp_corr_flow_t *flow, __u64 now_ns) {
     struct tcp_corr_metric_totals_t *metrics = tcp_corr_metrics_for_mode(flow->key.mode);
 
-    for (int i = 0; i < TCP_CORR_WINDOW; i++) {
+    for (int i = 0; i < tcp_corr_window; i++) {
         if (!flow->samples[i].active)
             continue;
         if (now_ns >= flow->samples[i].timestamp_ns &&
-            now_ns - flow->samples[i].timestamp_ns > TCP_CORR_SAMPLE_TTL_NS) {
+            now_ns - flow->samples[i].timestamp_ns > tcp_corr_sample_ttl_ns) {
             flow->samples[i].active = 0;
             if (metrics)
                 metrics->pending_evicted_ttl++;
@@ -327,7 +348,7 @@ static void expire_tcp_corr_samples(struct tcp_corr_flow_t *flow, __u64 now_ns) 
 }
 
 static int tcp_corr_flow_has_active_samples(const struct tcp_corr_flow_t *flow) {
-    for (int i = 0; i < TCP_CORR_WINDOW; i++) {
+    for (int i = 0; i < tcp_corr_window; i++) {
         if (flow->samples[i].active)
             return 1;
     }
@@ -337,12 +358,34 @@ static int tcp_corr_flow_has_active_samples(const struct tcp_corr_flow_t *flow) 
 static int tcp_corr_flow_active_sample_count(const struct tcp_corr_flow_t *flow) {
     int count = 0;
 
-    for (int i = 0; i < TCP_CORR_WINDOW; i++) {
+    for (int i = 0; i < tcp_corr_window; i++) {
         if (flow->samples[i].active)
             count++;
     }
 
     return count;
+}
+
+static void reset_tcp_corr_flow(struct tcp_corr_flow_t *flow) {
+    struct tcp_corr_sample_t *samples = flow->samples;
+
+    memset(samples, 0, (size_t)tcp_corr_window * sizeof(*samples));
+    memset(flow, 0, sizeof(*flow));
+    flow->samples = samples;
+}
+
+static int init_tcp_corr_flows(void) {
+    struct tcp_corr_sample_t *samples = calloc((size_t)tcp_corr_max_flows * tcp_corr_window, sizeof(*samples));
+
+    tcp_corr_flows = calloc(tcp_corr_max_flows, sizeof(*tcp_corr_flows));
+    if (!samples || !tcp_corr_flows) {
+        free(samples);
+        free(tcp_corr_flows);
+        return -1;
+    }
+    for (int i = 0; i < tcp_corr_max_flows; i++)
+        tcp_corr_flows[i].samples = samples + (size_t)i * tcp_corr_window;
+    return 0;
 }
 
 static struct tcp_corr_flow_t *lookup_tcp_corr_flow(const struct tcp_corr_key_t *key, __u64 now_ns, int create) {
@@ -351,7 +394,7 @@ static struct tcp_corr_flow_t *lookup_tcp_corr_flow(const struct tcp_corr_key_t 
     int oldest_index = -1;
     __u64 oldest_last_seen = 0;
 
-    for (int i = 0; i < TCP_CORR_MAX_FLOWS; i++) {
+    for (int i = 0; i < tcp_corr_max_flows; i++) {
         struct tcp_corr_flow_t *flow = &tcp_corr_flows[i];
 
         if (!flow->in_use) {
@@ -363,8 +406,8 @@ static struct tcp_corr_flow_t *lookup_tcp_corr_flow(const struct tcp_corr_key_t 
         expire_tcp_corr_samples(flow, now_ns);
         if (!tcp_corr_flow_has_active_samples(flow) &&
             now_ns >= flow->last_seen_ns &&
-            now_ns - flow->last_seen_ns > TCP_CORR_SAMPLE_TTL_NS) {
-            memset(flow, 0, sizeof(*flow));
+            now_ns - flow->last_seen_ns > tcp_corr_sample_ttl_ns) {
+            reset_tcp_corr_flow(flow);
             if (free_index < 0)
                 free_index = i;
             continue;
@@ -402,7 +445,7 @@ static struct tcp_corr_flow_t *lookup_tcp_corr_flow(const struct tcp_corr_key_t 
             metrics->pending_evicted_flow_reuse += (__u64)active_count;
     }
 
-    memset(&tcp_corr_flows[index], 0, sizeof(tcp_corr_flows[index]));
+    reset_tcp_corr_flow(&tcp_corr_flows[index]);
     tcp_corr_flows[index].in_use = 1;
     tcp_corr_flows[index].key = *key;
     tcp_corr_flows[index].last_seen_ns = now_ns;
@@ -800,7 +843,7 @@ static void handle_tcp_observation_event(void *ctx, int cpu, void *data, __u32 s
             return;
 
         if (repeated) {
-            for (int i = 0; i < TCP_CORR_WINDOW; i++) {
+            for (int i = 0; i < tcp_corr_window; i++) {
                 struct tcp_corr_sample_t *pending = &flow->samples[i];
                 if (pending->active && pending->seq == evt->seq &&
                     pending->teid == evt->teid && pending->outer_dst_ip == evt->outer_dst_ip)
@@ -827,14 +870,14 @@ static void handle_tcp_observation_event(void *ctx, int cpu, void *data, __u32 s
         }
 
         int slot_index = -1;
-        for (int i = 0; i < TCP_CORR_WINDOW; i++) {
+        for (int i = 0; i < tcp_corr_window; i++) {
             if (!flow->samples[i].active) {
                 slot_index = i;
                 break;
             }
         }
         if (slot_index < 0)
-            slot_index = flow->next_slot % TCP_CORR_WINDOW;
+            slot_index = flow->next_slot % tcp_corr_window;
 
         if (flow->samples[slot_index].active && metrics)
             metrics->pending_evicted_overwrite++;
@@ -852,7 +895,7 @@ static void handle_tcp_observation_event(void *ctx, int cpu, void *data, __u32 s
         flow->samples[slot_index].flags = evt->flags;
         flow->samples[slot_index].active = 1;
         flow->samples[slot_index].repeated = repeated;
-        flow->next_slot = (slot_index + 1) % TCP_CORR_WINDOW;
+        flow->next_slot = (slot_index + 1) % tcp_corr_window;
         flow->last_seen_ns = evt->timestamp_ns;
 
         if (debug_match_enabled) {
@@ -896,7 +939,7 @@ static void handle_tcp_observation_event(void *ctx, int cpu, void *data, __u32 s
     int best_index = -1;
 
     /* The ACK retires every sample it covers and is matched to the newest of them. */
-    for (int i = 0; i < TCP_CORR_WINDOW; i++) {
+    for (int i = 0; i < tcp_corr_window; i++) {
         struct tcp_corr_sample_t *sample = &flow->samples[i];
         struct tcp_corr_sample_t *best_sample;
 
@@ -1018,13 +1061,56 @@ static void handle_icmp_debug_event(void *ctx, int cpu, void *data, __u32 size) 
     json_object_put(root);
 }
 
-static void handle_tcp_observation_lost(void *ctx, int cpu, __u64 lost_cnt) {
-    (void)ctx;
+/* The context of each perf buffer is its stream name, which labels the lost-events counter. */
+static void handle_lost_events(void *ctx, int cpu, __u64 lost_cnt) {
+    const char *stream = ctx;
 
-    fprintf(stderr,
-            "[TCP-CORR] lost %llu tcp_observation events on cpu %d\n",
-            (unsigned long long)lost_cnt, cpu);
-    emit_lost_json("tcp_observation", lost_cnt);
+    fprintf(stderr, "lost %llu %s events on cpu %d\n", (unsigned long long)lost_cnt, stream, cpu);
+    emit_lost_json(stream, lost_cnt);
+}
+
+/* Reads a whole number in [1, max]; returns -1 if the text is not one. */
+static long parse_count(const char *text, long max) {
+    char *end;
+    long value = strtol(text, &end, 10);
+
+    if (end == text || *end || value < 1 || value > max)
+        return -1;
+    return value;
+}
+
+static int is_power_of_two(long value) {
+    return value > 0 && (value & (value - 1)) == 0;
+}
+
+static struct count_option_t *find_count_option(const char *name) {
+    for (size_t i = 0; i < sizeof(count_options) / sizeof(count_options[0]); i++) {
+        if (strcmp(count_options[i].name, name) == 0)
+            return &count_options[i];
+    }
+    return NULL;
+}
+
+/* Applies "name=entries" options to the BPF maps before they are created. */
+static int set_map_sizes(char **options, int count) {
+    for (int i = 0; i < count; i++) {
+        char *separator = strchr(options[i], '=');
+        long entries = separator ? parse_count(separator + 1, 1L << 24) : -1;
+        struct bpf_map *map;
+
+        if (entries < 0) {
+            fprintf(stderr, "Bad --map-entries value: %s\n", options[i]);
+            return -1;
+        }
+        *separator = '\0';
+        map = bpf_object__find_map_by_name(skel->obj, options[i]);
+        if (!map || bpf_map__set_max_entries(map, (__u32)entries)) {
+            fprintf(stderr, "Cannot resize BPF map: %s\n", options[i]);
+            return -1;
+        }
+        printf("BPF map %s: %ld entries\n", options[i], entries);
+    }
+    return 0;
 }
 
 static int populate_allowed_tunnels(int fd, const char *metadata)
@@ -1071,6 +1157,9 @@ int main(int argc, char **argv) {
     __u8 probe_role = PROBE_ROLE_GNB;
     __u8 debug_match = 0;
     __u8 packet_correlation = 0;
+    char *map_size_options[MAX_MAP_SIZE_OPTIONS];
+    int map_size_count = 0;
+    struct count_option_t *count_option;
 
     while (argi < argc) {
         if (strcmp(argv[argi], "--prio") == 0 && argi + 1 < argc) {
@@ -1094,10 +1183,33 @@ int main(int argc, char **argv) {
         } else if (strcmp(argv[argi], "--packet-correlation") == 0 ||
                    strcmp(argv[argi], "--packet-pairing") == 0) {
             packet_correlation = 1;
+        } else if (strcmp(argv[argi], "--map-entries") == 0 && argi + 1 < argc) {
+            if (map_size_count == MAX_MAP_SIZE_OPTIONS) {
+                fprintf(stderr, "At most %d --map-entries options\n", MAX_MAP_SIZE_OPTIONS);
+                return 1;
+            }
+            map_size_options[map_size_count++] = argv[++argi];
+        } else if ((count_option = find_count_option(argv[argi])) && argi + 1 < argc) {
+            *count_option->value = parse_count(argv[++argi], count_option->max);
+            if (*count_option->value < 0) {
+                fprintf(stderr, "%s needs a whole number from 1 to %ld\n", count_option->name, count_option->max);
+                return 1;
+            }
         } else {
             break;
         }
         argi++;
+    }
+
+    if (!is_power_of_two(latency_perf_pages) || !is_power_of_two(tcp_obs_perf_pages)) {
+        fprintf(stderr, "Perf buffer pages must be a power of two\n");
+        return 1;
+    }
+    tcp_corr_sample_ttl_ns = (__u64)tcp_corr_sample_ttl_ms * 1000000ULL;
+    if (init_tcp_corr_flows()) {
+        fprintf(stderr, "Cannot allocate the TCP correlator (%ld flows x %ld samples)\n",
+                tcp_corr_max_flows, tcp_corr_window);
+        return 1;
     }
 
     priority = prio;
@@ -1117,9 +1229,14 @@ int main(int argc, char **argv) {
     signal(SIGINT, sig_handler);
     signal(SIGTERM, sig_handler);
 
-    skel = gtp_latency_bpf__open_and_load();
+    skel = gtp_latency_bpf__open();
     if (!skel) {
+        fprintf(stderr, "Failed to open BPF skeleton\n");
+        return 1;
+    }
+    if (set_map_sizes(map_size_options, map_size_count) || gtp_latency_bpf__load(skel)) {
         fprintf(stderr, "Failed to load BPF skeleton\n");
+        gtp_latency_bpf__destroy(skel);
         return 1;
     }
 
@@ -1244,29 +1361,27 @@ int main(int argc, char **argv) {
 
     // Perf buffers
     struct perf_buffer *pb_latency =
-        perf_buffer__new(bpf_map__fd(skel->maps.latency_events), 8, handle_latency_event, NULL, NULL, NULL);
+        perf_buffer__new(bpf_map__fd(skel->maps.latency_events), latency_perf_pages,
+                         handle_latency_event, handle_lost_events, "latency", NULL);
 
     struct perf_buffer *pb_teid =
-        perf_buffer__new(bpf_map__fd(skel->maps.teid_events), 8, handle_teid_event, NULL, NULL, NULL);
+        perf_buffer__new(bpf_map__fd(skel->maps.teid_events), 8,
+                         handle_teid_event, handle_lost_events, "teid", NULL);
 
     struct perf_buffer *pb_flow =
-        perf_buffer__new(bpf_map__fd(skel->maps.flow_events), 8, handle_flow_event, NULL, NULL, NULL);
+        perf_buffer__new(bpf_map__fd(skel->maps.flow_events), 8,
+                         handle_flow_event, handle_lost_events, "flow", NULL);
 
     struct perf_buffer *pb_tcp_observation =
-        perf_buffer__new(
-            bpf_map__fd(skel->maps.tcp_observation_events),
-            TCP_OBS_PERF_PAGES,
-            handle_tcp_observation_event,
-            handle_tcp_observation_lost,
-            NULL,
-            NULL
-        );
+        perf_buffer__new(bpf_map__fd(skel->maps.tcp_observation_events), tcp_obs_perf_pages,
+                         handle_tcp_observation_event, handle_lost_events, "tcp_observation", NULL);
 
     struct perf_buffer *pb_icmp_debug = NULL;
 
     if (debug_match) {
         pb_icmp_debug =
-            perf_buffer__new(bpf_map__fd(skel->maps.icmp_debug_events), 8, handle_icmp_debug_event, NULL, NULL, NULL);
+            perf_buffer__new(bpf_map__fd(skel->maps.icmp_debug_events), 8,
+                             handle_icmp_debug_event, handle_lost_events, "icmp_debug", NULL);
     }
 
     if (!pb_latency || !pb_teid || !pb_flow || !pb_tcp_observation || (debug_match && !pb_icmp_debug)) {
@@ -1281,12 +1396,12 @@ int main(int argc, char **argv) {
            packet_correlation ? " with same-packet RTT forwarding" : "");
 
     while (!exiting) {
-        perf_buffer__poll(pb_latency, 10);
-        perf_buffer__poll(pb_teid, 10);
-        perf_buffer__poll(pb_flow, 10);
-        perf_buffer__poll(pb_tcp_observation, 10);
+        perf_buffer__poll(pb_latency, poll_timeout_ms);
+        perf_buffer__poll(pb_teid, poll_timeout_ms);
+        perf_buffer__poll(pb_flow, poll_timeout_ms);
+        perf_buffer__poll(pb_tcp_observation, poll_timeout_ms);
         if (pb_icmp_debug)
-            perf_buffer__poll(pb_icmp_debug, 10);
+            perf_buffer__poll(pb_icmp_debug, poll_timeout_ms);
         flush_tcp_corr_metrics(0);
     }
 
