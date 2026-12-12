@@ -502,7 +502,11 @@ destroy_skel:
 static void sig_handler(int signo) {
     (void)signo;
     exiting = 1;
+#ifndef REVISED_PROBE
     cleanup();
+#endif
+    /* REVISED_PROBE: the event loop ends within poll_timeout_ms and main cleans up; cleaning up here would destroy
+     * the skeleton under the loop, which then reads skel for the last match_stats (segfault on stop). */
 }
 
 static void handle_teid_event(void *ctx, int cpu, void *data, __u32 size) {
