@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from typing import Any
 
 
+NGAP_PORT = 38412  # the AMF's SCTP port for N2 (TS 38.412)
 RAN_UE_ID_FIELDS = ("ran_ue_ngap_id",)
 AMF_UE_ID_FIELDS = ("amf_ue_ngap_id",)
 GTP_TEID_FIELDS = ("gtp_teid",)
@@ -128,6 +129,12 @@ def sctp_association_key(packet: Any) -> tuple[tuple[str, int], tuple[str, int]]
         return tuple(sorted(endpoints))
     except (AttributeError, TypeError, ValueError):
         return None
+
+
+def ran_n2_address(association: tuple[tuple[str, int], tuple[str, int]]) -> str | None:
+    """The NG-RAN node's (gNB or CU-CP) end of an N2 association: the endpoint off the AMF's NGAP port."""
+    ran = [ip for ip, port in association if port != NGAP_PORT]
+    return ran[0] if len(ran) == 1 else None
 
 
 def oai_identity_handoff_enabled(interface: str, flag: str) -> bool:
@@ -795,7 +802,7 @@ class RedisWriter:
         sd = str(session.get("SD") or "unknown")
         base = {"ran_ue_id": ran, "session_key": ran_key, "sst": sst, "sd": sd,
                 "ngap_scope": str(session.get("NGAP_SCOPE", ""))}
-        for field in ("gnb_n3_ip", "upf_n3_ip"):
+        for field in ("gnb_n3_ip", "upf_n3_ip", "gnb_n2_ip"):
             if session.get(field):
                 base[field] = str(session[field])
         if session.get("AMF_UE_ID") is not None:
@@ -889,11 +896,14 @@ class RedisWriter:
 class NgapProcessor:
     def __init__(self, writer: RedisWriter, stats: SnifferStats,
                  *, enable_identity_handoff: bool = False,
-                 scope: str | None = None) -> None:
+                 scope: str | None = None, gnb_n2_ip: str | None = None) -> None:
         self.writer = writer
         self.stats = stats
         self.sessions = SessionTracker()
         self.scope = scope or os.getenv("HOSTNAME", "amf")
+        # RAN UE NGAP ids are unique per NG-RAN node: its N2 address names the node that allocated them, and lies on
+        # the pod that holds the UE's RRC (a gNB or CU-CP), unlike its N3 address, which a CU-UP holds
+        self.gnb_n2_ip = gnb_n2_ip
         self.enable_identity_handoff = enable_identity_handoff
         self.pending_identity: dict[int, tuple[str, int, float]] = {}
         self.ambiguous_identity: dict[int, float] = {}
@@ -959,6 +969,8 @@ class NgapProcessor:
         teids = all_ngap_teids(layer)
         session = self.sessions.get(ran_id, amf_id)
         session["NGAP_SCOPE"] = self.scope
+        if self.gnb_n2_ip:
+            session["gnb_n2_ip"] = self.gnb_n2_ip
         old_amf_id = session.pop("_handoff_old_amf_id", None) if amf_id is not None else None
         handoff_confirmed = False
         if old_amf_id is not None:
@@ -1284,6 +1296,7 @@ def main() -> int:
                         association_processors[association] = NgapProcessor(
                             writer, stats, enable_identity_handoff=oai_handoff_enabled,
                             scope=hashlib.sha256(json.dumps(association).encode()).hexdigest(),
+                            gnb_n2_ip=ran_n2_address(association),
                         )
                     packet_processor = association_processors[association]
                 else:

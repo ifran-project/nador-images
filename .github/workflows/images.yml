@@ -59,6 +59,9 @@ jobs:
       - name: Check one-way link and transit matching
         if: matrix.component == 'n3-oneway'
         run: PYTHONPATH=n3-oneway python3 -m unittest discover -s n3-oneway
+      - name: Check the N2 scope of AMF sessions
+        if: matrix.component == 'amf-sniffer'
+        run: PYTHONPATH=amf-sniffer:common python3 -m unittest discover -s amf-sniffer
       - name: Build image
         run: |
           docker build --pull --platform "$PLATFORM" \

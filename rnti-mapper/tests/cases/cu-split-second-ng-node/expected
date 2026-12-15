@@ -1,0 +1,2 @@
+open5gs
+ran_ue_info{ran_node="cucp",ran_component="cucp",rnti="c588",pci="",ran_ue_id="1",imsi="001010000000006",ue_name="qhat01"} 1
