@@ -186,6 +186,14 @@ static __always_inline int match_debug_enabled(void)
     return cfg && cfg->debug;
 }
 
+static __always_inline int lean_events_enabled(void)
+{
+    __u32 key = 0;
+    struct latency_config_t *cfg = bpf_map_lookup_elem(&latency_config_map, &key);
+
+    return cfg && cfg->lean_events;
+}
+
 static __always_inline __u8 get_probe_role(void)
 {
     __u32 key = 0;
@@ -462,7 +470,8 @@ static __noinline void parse_inner_ipv4_flow(
         evt.proto = 255;
         evt.direction = direction;
         evt.timestamp_ns = bpf_ktime_get_ns();
-        bpf_perf_event_output(skb, &flow_events, BPF_F_CURRENT_CPU, &evt, sizeof(evt));
+        if (!lean_events_enabled())
+            bpf_perf_event_output(skb, &flow_events, BPF_F_CURRENT_CPU, &evt, sizeof(evt));
         return;
     }
 
@@ -810,7 +819,8 @@ static __noinline void parse_inner_ipv4_flow(
         }
     }
 
-    bpf_perf_event_output(skb, &flow_events, BPF_F_CURRENT_CPU, &evt, sizeof(evt));
+    if (!lean_events_enabled())
+        bpf_perf_event_output(skb, &flow_events, BPF_F_CURRENT_CPU, &evt, sizeof(evt));
 }
 
 SEC("tc")
@@ -842,7 +852,8 @@ int tc_gtp_teid_ingress(struct __sk_buff *skb) {
     struct teid_event_t evt = {};
     evt.teid = teid;
     evt.source = 0;
-    bpf_perf_event_output(skb, &teid_events, BPF_F_CURRENT_CPU, &evt, sizeof(evt));
+    if (!lean_events_enabled())
+        bpf_perf_event_output(skb, &teid_events, BPF_F_CURRENT_CPU, &evt, sizeof(evt));
 
     parse_inner_ipv4_flow(skb, payload_offset, teid, 0);
     return TC_ACT_PIPE;
@@ -877,7 +888,8 @@ int tc_gtp_teid_egress(struct __sk_buff *skb) {
     struct teid_event_t evt = {};
     evt.teid = teid;
     evt.source = 1;
-    bpf_perf_event_output(skb, &teid_events, BPF_F_CURRENT_CPU, &evt, sizeof(evt));
+    if (!lean_events_enabled())
+        bpf_perf_event_output(skb, &teid_events, BPF_F_CURRENT_CPU, &evt, sizeof(evt));
 
     parse_inner_ipv4_flow(skb, payload_offset, teid, 1);
     return TC_ACT_PIPE;

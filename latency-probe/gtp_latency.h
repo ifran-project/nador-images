@@ -43,6 +43,8 @@ struct latency_config_t {
     __u8 debug;
     __u8 role;
     __u8 filter_tunnels;
+    __u8 lean_events;  /* no per-packet TEID and flow events (they only feed debug output) */
+    __u8 reserved[3];
 };
 
 struct latency_tunnel_key {

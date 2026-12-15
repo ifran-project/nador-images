@@ -9,6 +9,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <stdint.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <time.h>
@@ -49,6 +50,9 @@ static __u64 tcp_corr_sample_ttl_ns;
 static long latency_perf_pages = 8;
 static long tcp_obs_perf_pages = 256;
 static long poll_timeout_ms = 10;
+/* --lean-events: no per-packet TEID and flow events, a correlator lookup that compares flow keys only (samples
+ * expire in the flow found, and in a sweep over every flow each second), one epoll over every buffer. */
+static __u8 lean_events = 0;
 
 struct count_option_t {
     const char *name;
@@ -403,6 +407,19 @@ static struct tcp_corr_flow_t *lookup_tcp_corr_flow(const struct tcp_corr_key_t 
             continue;
         }
 
+        if (lean_events) {
+            if (tcp_corr_key_equal(&flow->key, key)) {
+                expire_tcp_corr_samples(flow, now_ns);
+                flow->last_seen_ns = now_ns;
+                return flow;
+            }
+            if (oldest_index < 0 || flow->last_seen_ns < oldest_last_seen) {
+                oldest_index = i;
+                oldest_last_seen = flow->last_seen_ns;
+            }
+            continue;
+        }
+
         expire_tcp_corr_samples(flow, now_ns);
         if (!tcp_corr_flow_has_active_samples(flow) &&
             now_ns >= flow->last_seen_ns &&
@@ -450,6 +467,25 @@ static struct tcp_corr_flow_t *lookup_tcp_corr_flow(const struct tcp_corr_key_t 
     tcp_corr_flows[index].key = *key;
     tcp_corr_flows[index].last_seen_ns = now_ns;
     return &tcp_corr_flows[index];
+}
+
+/* --lean-events: what the lookup no longer does on every packet, once a second over every flow. */
+static void sweep_tcp_corr_flows(void) {
+    static __u64 last_sweep_ns = 0;
+    __u64 now_ns = monotonic_time_ns();  /* the clock of the samples' kernel timestamps */
+
+    if (now_ns - last_sweep_ns < 1000000000ULL)
+        return;
+    last_sweep_ns = now_ns;
+    for (int i = 0; i < tcp_corr_max_flows; i++) {
+        struct tcp_corr_flow_t *flow = &tcp_corr_flows[i];
+        if (!flow->in_use)
+            continue;
+        expire_tcp_corr_samples(flow, now_ns);
+        if (!tcp_corr_flow_has_active_samples(flow) && now_ns >= flow->last_seen_ns &&
+            now_ns - flow->last_seen_ns > tcp_corr_sample_ttl_ns)
+            reset_tcp_corr_flow(flow);
+    }
 }
 
 static void cleanup(void) {
@@ -1180,6 +1216,8 @@ int main(int argc, char **argv) {
             }
         } else if (strcmp(argv[argi], "--debug-match") == 0) {
             debug_match = 1;
+        } else if (strcmp(argv[argi], "--lean-events") == 0) {
+            lean_events = 1;
         } else if (strcmp(argv[argi], "--packet-correlation") == 0 ||
                    strcmp(argv[argi], "--packet-pairing") == 0) {
             packet_correlation = 1;
@@ -1259,6 +1297,7 @@ int main(int argc, char **argv) {
         cfg.debug = debug_match;
         cfg.role = probe_role;
         cfg.filter_tunnels = filter_tunnels;
+        cfg.lean_events = lean_events;
         if (bpf_map_update_elem(map_fd_latency_config, &config_key, &cfg, BPF_ANY) != 0) {
             fprintf(stderr, "Failed to set latency config\n");
             cleanup();
@@ -1395,14 +1434,44 @@ int main(int argc, char **argv) {
            debug_match ? " with match debug" : "",
            packet_correlation ? " with same-packet RTT forwarding" : "");
 
-    while (!exiting) {
-        perf_buffer__poll(pb_latency, poll_timeout_ms);
-        perf_buffer__poll(pb_teid, poll_timeout_ms);
-        perf_buffer__poll(pb_flow, poll_timeout_ms);
-        perf_buffer__poll(pb_tcp_observation, poll_timeout_ms);
-        if (pb_icmp_debug)
-            perf_buffer__poll(pb_icmp_debug, poll_timeout_ms);
-        flush_tcp_corr_metrics(0);
+    if (lean_events) {
+        /* One wait over every buffer: a busy buffer is read as soon as it has data, never behind the timeout of
+         * an empty one. */
+        struct perf_buffer *buffers[] = {pb_latency, pb_teid, pb_flow, pb_tcp_observation, pb_icmp_debug};
+        int count = pb_icmp_debug ? 5 : 4;
+        int epoll_fd = epoll_create1(0);
+        struct epoll_event ready[8];
+
+        for (int i = 0; epoll_fd >= 0 && i < count; i++) {
+            struct epoll_event event = {.events = EPOLLIN, .data.u32 = (__u32)i};
+            if (epoll_ctl(epoll_fd, EPOLL_CTL_ADD, perf_buffer__epoll_fd(buffers[i]), &event) < 0) {
+                close(epoll_fd);
+                epoll_fd = -1;
+            }
+        }
+        if (epoll_fd < 0) {
+            fprintf(stderr, "Cannot wait on the perf buffers\n");
+            cleanup();
+            return 1;
+        }
+        while (!exiting) {
+            int n = epoll_wait(epoll_fd, ready, 8, (int)poll_timeout_ms);
+            for (int i = 0; i < n; i++)
+                perf_buffer__consume(buffers[ready[i].data.u32]);
+            flush_tcp_corr_metrics(0);
+            sweep_tcp_corr_flows();
+        }
+        close(epoll_fd);
+    } else {
+        while (!exiting) {
+            perf_buffer__poll(pb_latency, poll_timeout_ms);
+            perf_buffer__poll(pb_teid, poll_timeout_ms);
+            perf_buffer__poll(pb_flow, poll_timeout_ms);
+            perf_buffer__poll(pb_tcp_observation, poll_timeout_ms);
+            if (pb_icmp_debug)
+                perf_buffer__poll(pb_icmp_debug, poll_timeout_ms);
+            flush_tcp_corr_metrics(0);
+        }
     }
 
     flush_tcp_corr_metrics(1);
