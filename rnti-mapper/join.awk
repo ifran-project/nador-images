@@ -11,16 +11,19 @@
 #   ue_names       "IMSI name" lines ('#' comments)
 #   core.log       OAI AMF log ("UEs' Information" tables), Open5GS AMF attach lines or free5gc AMF lines tagged
 #                  [amf_ue_ngap_id:RU:n,AU:m(3GPP)]
-#   inventory.json ue-mapper-api /inventory/ues (may be empty): IMSI per (gnb_id = gNB N3 IP, RAN UE NGAP id), exact
+#   inventory.json ue-mapper-api /inventory/ues (may be empty): IMSI per (gNB N2 IP or gnb_id = gNB N3 IP, RAN UE
+#                  NGAP id), exact
 #   node_ips       "<component> <ip> ..." lines: IPs of each RRC node pod (pod network and Multus)
 #   *@oai.txt      OAI nrRRC_stats.log of a gNB / CU / CU-CP
 #   *@ocudu.txt    OCUDU gNB/CU log lines "c-rnti=" and "ran_ue=" (CU-CP and NGAP at info level), and of a CU-CP its
 #                  F1AP lines "PDU du=", "Trigger intra-CU (inter-DU) handover" and "UE Removal Routine" lines
 #   *@dus.txt      "<gNB-DU ID> <DU component>" lines of an OCUDU CU-CP: names the DU of each UE (gnb_du_id)
 #
-# RAN UE NGAP ids are allocated by each NG node (gNB, CU) independently. An inventory row whose gnb_id is an IP of an
-# RRC node binds the IMSI to that node exactly. Otherwise (no inventory, N3 IP not on the RRC node pod) the core view
-# is keyed by the id alone, and an id used by several RRC nodes at once is reported as imsi="ambiguous".
+# RAN UE NGAP ids are allocated by each NG node (gNB, CU-CP) independently. An inventory row whose gnb_n2_ip (the NG
+# node's end of N2, on the gNB or CU-CP pod) or else gnb_id is an IP of an RRC node binds the IMSI to that node
+# exactly. With a CU/DU split only the N2 IP can: the N3 IP is the CU-UP's. Otherwise (no inventory, neither IP on the
+# RRC node pod) the core view is keyed by the id alone, and an id used by several NG nodes at once (a second gNB on the
+# same AMF) is reported as imsi="ambiguous".
 # Written for busybox awk (no gawk extensions).
 
 function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
@@ -127,7 +130,7 @@ FILENAME == ARGV[3] { buf = buf $0; next }
 # RRC node pod IPs
 FILENAME == ARGV[4] { for (i = 2; i <= NF; i++) node_of_ip[$i] = $1; next }
 
-function load_inventory(   n, i, o, id, im, ip) {
+function load_inventory(   n, i, o, id, im, n2, ip) {
   if (loaded) return
   loaded = 1
   n = split(buf, o, "}")
@@ -137,9 +140,11 @@ function load_inventory(   n, i, o, id, im, ip) {
     if (match(o[i], /"imsi": *"[0-9]+"/)) { im = substr(o[i], RSTART + 7, RLENGTH - 7); gsub(/[^0-9]/, "", im) }
     if (id == "" || im == "") continue
     id += 0
-    ip = ""
+    n2 = ""; ip = ""
+    if (match(o[i], /"gnb_n2_ip": *"[0-9.]+"/)) { n2 = substr(o[i], RSTART, RLENGTH); sub(/^"gnb_n2_ip": *"/, "", n2); sub(/"$/, "", n2) }
     if (match(o[i], /"gnb_id": *"[0-9.]+"/)) { ip = substr(o[i], RSTART, RLENGTH); sub(/^"gnb_id": *"/, "", ip); sub(/"$/, "", ip) }
-    if (ip in node_of_ip) scoped[node_of_ip[ip] SUBSEP id] = im     # exact: this RRC node, this id
+    if (n2 in node_of_ip) scoped[node_of_ip[n2] SUBSEP id] = im      # exact: this RRC node, this id
+    else if (ip in node_of_ip) scoped[node_of_ip[ip] SUBSEP id] = im
     # one id with two identities in the inventory (two NG nodes): not resolvable from the id alone
     if ((id in inv) && inv[id] != im) { amb[id] = 1; delete imsi_of[id]; inv_amb[id] = 1; continue }
     inv[id] = im

@@ -123,6 +123,7 @@ def build_inventory_rows(limit: int = 500):
                 "session_key": ran_key,
                 "gnb_id": ran_info.get("gnb_n3_ip") or ran_info.get("ngap_scope"),
                 "gnb_n3_ip": ran_info.get("gnb_n3_ip"),
+                "gnb_n2_ip": ran_info.get("gnb_n2_ip"),
                 "upf_n3_ip": ran_info.get("upf_n3_ip"),
                 **{key: ul_h.get(key) or dl_h.get(key) for key in
                    ("smf_seid", "smf_pfcp_ip", "upf_seid", "upf_pfcp_ip")},
