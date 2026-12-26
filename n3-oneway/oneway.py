@@ -22,6 +22,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 NS = 10**9
 TTL = 3 * NS
 MAX_PENDING = 16384
+MAX_EVENTS = 4096
+CALIBRATION_PERIOD = NS // 20
+CALIBRATION_BURST = 8
+MAX_DRIFT_PPM = 1000
 LABELS = (("tcp", "uplink"), ("tcp", "downlink"), ("udp", "uplink"), ("udp", "downlink"))
 BUCKETS = (.0001, .00025, .0005, .001, .0025, .005, .01, .025, .05, .1, .25, 1)
 EVENT = struct.Struct("=QQQ4s4sIBB2x")
@@ -53,6 +57,57 @@ def clock_interval(t1, t2, t3, t4):
     if t4 < t1 or t3 < t2 or t3-t4 > t2-t1:
         raise ValueError("invalid clock exchange")
     return t3-t4, t2-t1
+
+
+def read_boot_id():
+    """Identify the running kernel, and so the clocks: containers of one machine share it."""
+    with open("/proc/sys/kernel/random/boot_id") as file:
+        return bytes.fromhex(file.read().strip().replace("-", ""))
+
+
+def clock_reply(request, received, key, boot_id):
+    """Collector's answer to a clock request, or None if the request is not authentic."""
+    nonce = request[:16]
+    if len(request) != 48 or not hmac.compare_digest(request[16:], hmac.digest(key, nonce, "sha256")):
+        return None
+    reply = nonce + struct.pack("!QQ", received, time.time_ns()) + boot_id
+    return reply + hmac.digest(key, reply, "sha256")
+
+
+def exchange_clock(clock, key, boot_id):
+    """One calibration: observer monotonic time, bounds of collector time minus it, and drift in ppm."""
+    nonce = os.urandom(16)
+    request = nonce + hmac.digest(key, nonce, "sha256")
+    t1 = time.monotonic_ns()
+    clock.send(request)
+    while (reply := clock.recv(80))[:16] != nonce:
+        pass  # late reply to an earlier request
+    t4 = time.monotonic_ns()
+    if len(reply) != 80 or not hmac.compare_digest(reply[48:], hmac.digest(key, reply[:48], "sha256")):
+        raise ValueError("invalid clock reply")
+    if reply[32:48] == boot_id:
+        # Same kernel as the collector: read its clock directly, to 1 us, and it cannot drift.
+        t1, now, t4 = time.monotonic_ns(), time.time_ns(), time.monotonic_ns()
+        return t4, now-t4-1000, now-t1+1000, 0
+    return t4, *clock_interval(t1, *struct.unpack("!QQ", reply[16:32]), t4), MAX_DRIFT_PPM
+
+
+def calibrate(clock, key, boot_id):
+    """Tightest exchange of a burst, or None: the first ones are slower, after an idle period."""
+    samples = []
+    try:
+        for _ in range(CALIBRATION_BURST):
+            samples.append(exchange_clock(clock, key, boot_id))
+    except (OSError, ValueError):
+        pass
+    return min(samples, key=lambda sample: sample[2]-sample[1], default=None)
+
+
+def clock_bounds(samples, at):
+    """Bounds of collector minus observer clock at a time, each calibration widened by its possible drift."""
+    margins = [abs(at-stamp)*ppm//10**6 for stamp, _, _, ppm in samples]
+    return (max(lo-margin for (_, lo, _, _), margin in zip(samples, margins)),
+            min(hi+margin for (_, _, hi, _), margin in zip(samples, margins)))
 
 
 class Pairer:
@@ -191,6 +246,7 @@ def serve(args, token):
     key = bytes.fromhex(token)
     clock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     clock.bind((args.bind, args.port))
+    boot_id = read_boot_id()
 
     def write_samples():
         while True:
@@ -202,11 +258,10 @@ def serve(args, token):
     def clock_server():
         while True:
             data, peer = clock.recvfrom(64)
-            t2 = time.time_ns()
-            if len(data) == 48 and hmac.compare_digest(data[16:], hmac.digest(key, data[:16], "sha256")):
-                reply = data[:16] + struct.pack("!QQ", t2, time.time_ns())
+            received = time.time_ns()
+            if reply := clock_reply(data, received, key, boot_id):
                 try:
-                    clock.sendto(reply + hmac.digest(key, reply, "sha256"), peer)
+                    clock.sendto(reply, peer)
                 except OSError:
                     continue
 
@@ -291,7 +346,7 @@ def serve(args, token):
 
 
 def agent(args, token):
-    events = queue.Queue(maxsize=4096)
+    events = collections.deque()
     dropped = 0
     kernel_dropped = 0
     failures = []
@@ -309,19 +364,20 @@ def agent(args, token):
                 if not proto:
                     kernel_dropped = ts
                     continue
-                direction = "uplink" if uplink else "downlink"
-                try:
-                    gnb, upf = (src, dst) if uplink else (dst, src)
-                    events.put_nowait((f"{a:016x}{b:016x}", {6: "tcp", 17: "udp"}[proto],
-                                       direction, ts, f"{dst.hex()}:{teid:08x}",
-                                       socket.inet_ntoa(gnb), socket.inet_ntoa(upf)))
-                except queue.Full:
+                if len(events) >= MAX_EVENTS:
                     dropped += 1
+                    continue
+                direction = "uplink" if uplink else "downlink"
+                gnb, upf = (src, dst) if uplink else (dst, src)
+                events.append((f"{a:016x}{b:016x}", {6: "tcp", 17: "udp"}[proto],
+                               direction, ts, f"{dst.hex()}:{teid:08x}",
+                               socket.inet_ntoa(gnb), socket.inet_ntoa(upf)))
         except (ValueError, KeyError, struct.error) as exc:
             failures.append(exc)
 
     key = hashlib.sha256(b"nador-n3-observer" + bytes.fromhex(token)).hexdigest()
     clock_key = bytes.fromhex(token)
+    boot_id = read_boot_id()
     endpoint = urlsplit(args.url)
     clock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     clock.connect((endpoint.hostname, endpoint.port or args.port))
@@ -336,53 +392,32 @@ def agent(args, token):
     thread.start()
     samples = collections.deque(maxlen=8)
     last_cal = 0
-    epoch = time.time_ns()-time.monotonic_ns()
     try:
         while capture.poll() is None and not failures:
-            mono = time.monotonic_ns()
-            if mono-last_cal >= NS//4:
-                try:
-                    nonce = os.urandom(16)
-                    probe = nonce + hmac.digest(clock_key, nonce, "sha256")
-                    t1 = time.time_ns()
-                    clock.send(probe)
-                    reply = clock.recv(64)
-                    t4 = time.time_ns()
-                    if len(reply) != 64 or reply[:16] != nonce or not hmac.compare_digest(
-                        reply[32:], hmac.digest(clock_key, reply[:32], "sha256")
-                    ):
-                        raise ValueError("invalid clock reply")
-                    t2, t3 = struct.unpack("!QQ", reply[16:32])
-                    bracket = clock_interval(t1, t2, t3, t4)
-                    new_epoch = t4-time.monotonic_ns()
-                    if abs(new_epoch-epoch) > 200_000:
+            sample = None
+            if time.monotonic_ns()-last_cal >= CALIBRATION_PERIOD:
+                last_cal = time.monotonic_ns()
+                if sample := calibrate(clock, clock_key, boot_id):
+                    lo, hi = clock_bounds([*samples, sample], sample[0])
+                    if lo > hi:  # the collector's clock was stepped
                         samples.clear()
-                        while not events.empty():
-                            events.get_nowait()
-                    epoch = new_epoch
-                    samples.append((t4, *bracket))
-                except (OSError, ValueError):
-                    pass
-                last_cal = mono
-            now = time.time_ns()
-            fresh = [(stamp, lo, hi) for stamp,lo,hi in samples if 0 <= now-stamp < NS]
+                        events.clear()
+                    samples.append(sample)
             batch = []
-            if len(fresh) >= 2:
-                # Widen brackets for clock drift; never treat this as a hard bound.
-                lo = max(a-(now-t+NS//4)//1000 for t,a,b in fresh)
-                hi = min(b+(now-t+NS//4)//1000 for t,a,b in fresh)
-                if lo <= hi:
-                    while len(batch) < 256 and not events.empty():
-                        identity, proto, direction, ts, tunnel, gnb, upf = events.get_nowait()
-                        ts += epoch
-                        if ts >= fresh[0][0]-NS//4:
-                            batch.append([identity, proto, direction, ts+(lo+hi)//2, (hi-lo+1)//2, tunnel, gnb, upf])
-                    if batch or mono == last_cal:
-                        try:
-                            addr = args.gnb if args.role == "gnb" else args.upf
-                            request("/observations", json.dumps([args.role, addr, batch, [(hi-lo+1)//2, fresh[-1][0]+(lo+hi)//2, dropped, kernel_dropped]]).encode())
-                        except OSError:
-                            dropped += len(batch)
+            # A packet waits for the calibration that follows it, so that one is close on each side.
+            while samples and events and events[0][3] <= samples[-1][0] and len(batch) < 256:
+                identity, proto, direction, ts, tunnel, gnb, upf = events.popleft()
+                lo, hi = clock_bounds(samples, ts)
+                batch.append([identity, proto, direction, ts+(lo+hi)//2, (hi-lo+1)//2, tunnel, gnb, upf])
+            if batch or sample:
+                lo, hi = clock_bounds(samples, samples[-1][0])
+                uncertainty = max((row[4] for row in batch), default=(hi-lo+1)//2)
+                quality = [uncertainty, samples[-1][0]+(lo+hi)//2, dropped, kernel_dropped]
+                addr = args.gnb if args.role == "gnb" else args.upf
+                try:
+                    request("/observations", json.dumps([args.role, addr, batch, quality]).encode())
+                except OSError:
+                    dropped += len(batch)
             time.sleep(.02)
         raise RuntimeError(f"capture stopped: {failures or capture.returncode}")
     finally:

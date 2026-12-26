@@ -1,7 +1,10 @@
 import queue
+import time
 import unittest
+from unittest import mock
 
-from oneway import NS, TTL, Pairer, clock_interval, slice_inventory
+from oneway import (MAX_DRIFT_PPM, NS, TTL, Pairer, calibrate, clock_bounds, clock_interval, clock_reply,
+                    exchange_clock, slice_inventory)
 from upf_transit import Transit
 
 TUNNEL = "0a000001:0000002a"
@@ -29,6 +32,66 @@ class UpfTransitTests(unittest.TestCase):
         collector.flush(2 * NS + TTL)
         self.assertEqual(collector.events[("udp", "uplink"), "ambiguous"], 1)
         self.assertFalse(collector.slice_hist)
+
+
+class Collector:
+    """Clock socket of an observer, with the collector's answers."""
+
+    def __init__(self, late=(), signature=None):
+        self.replies, self.signature = list(late), signature
+
+    def send(self, request):
+        reply = clock_reply(request, time.time_ns(), b"k"*32, b"c"*16)
+        self.replies.append(reply[:48]+(self.signature or reply[48:]))
+
+    def recv(self, _):
+        return self.replies.pop(0)
+
+
+class ClockTests(unittest.TestCase):
+    def test_exchange_brackets_the_offset(self):
+        for boot_id, drift in ((b"o"*16, MAX_DRIFT_PPM), (b"c"*16, 0)):
+            before = time.time_ns()-time.monotonic_ns()
+            stamp, lo, hi, ppm = exchange_clock(Collector(), b"k"*32, boot_id)
+            self.assertLessEqual(lo, hi)
+            self.assertAlmostEqual((lo+hi)/2, before, delta=NS//100)
+            self.assertLessEqual(stamp, time.monotonic_ns())
+            self.assertEqual(ppm, drift)
+
+    def test_coarse_clock_of_the_same_machine_is_not_a_step(self):
+        with mock.patch("oneway.time") as clocks:
+            ticks = iter(range(0, NS, 137))
+            clocks.monotonic_ns.side_effect = lambda: next(ticks)
+            clocks.time_ns.side_effect = lambda: NS + next(ticks)//1000*1000
+            samples = [exchange_clock(Collector(), b"k"*32, b"c"*16) for _ in range(100)]
+        lo, hi = clock_bounds(samples, samples[-1][0])
+        self.assertLessEqual(lo, hi)
+
+    def test_late_reply_is_skipped(self):
+        clock = Collector(late=[b"x"*80])
+        exchange_clock(clock, b"k"*32, b"o"*16)
+        self.assertFalse(clock.replies)
+
+    def test_unauthentic_messages_are_rejected(self):
+        self.assertIsNone(clock_reply(b"x"*48, 0, b"k"*32, b"c"*16))
+        with self.assertRaises(ValueError):
+            exchange_clock(Collector(signature=b"z"*32), b"k"*32, b"o"*16)
+
+    def test_calibration_keeps_the_tightest_exchange_before_a_timeout(self):
+        slow, fast = (1, 0, 110, 1000), (2, 40, 62, 1000)
+        for results, expected in (([slow, fast, slow, TimeoutError()], fast), ([TimeoutError()], None)):
+            with mock.patch("oneway.exchange_clock", side_effect=results):
+                self.assertEqual(calibrate(None, b"", b""), expected)
+
+    def test_margin_grows_with_the_distance_to_the_calibrations(self):
+        first, second = (0, -10_000, 10_000, 1000), (50_000_000, -10_000, 10_000, 1000)
+        for at, margin in ((0, 0), (25_000_000, 25_000), (50_000_000, 0), (250_000_000, 200_000)):
+            self.assertEqual(clock_bounds([first, second], at), (-10_000-margin, 10_000+margin))
+        self.assertEqual(clock_bounds([(0, -10, 10, 0)], NS), (-10, 10))
+
+    def test_stepped_clock_leaves_no_common_offset(self):
+        lo, hi = clock_bounds([(0, 0, 20_000, 1000), (50_000_000, NS, NS+20_000, 1000)], 50_000_000)
+        self.assertGreater(lo, hi)
 
 
 class OneWayTests(unittest.TestCase):
