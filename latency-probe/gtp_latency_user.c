@@ -59,6 +59,13 @@ static long poll_timeout_ms = 10;
 static __u8 no_teid_flow_events = 0;
 static __u8 keyed_lookup = 0;
 static __u8 epoll_reader = 0;
+/* Accuracy checks against a capture:
+ * --entry-timestamp: the kernel times each packet once, when its TC program starts, so the probe's own work
+ *   (events emitted before the data's timestamp or after the ACK's) is not counted in the RTT;
+ * --sample-times: each latency record also carries the data and ACK times (CLOCK_MONOTONIC, ns) and the ACK
+ *   number (ICMP: echo sequence), so its samples can be paired with captured packets one by one. */
+static __u8 entry_timestamp = 0;
+static __u8 sample_times = 0;
 
 struct count_option_t {
     const char *name;
@@ -631,7 +638,12 @@ static void send_json_to_packet_collector(json_object *root) {
                  (struct sockaddr *)&packet_collector_addr, packet_collector_addrlen);
 }
 
-static void emit_latency_json(__u32 teid, __u8 mode, __u8 kind, __u64 latency_ns, __u32 outer_dst_ip) {
+static void emit_latency_json(const struct latency_event_t *evt) {
+    __u32 teid = evt->teid;
+    __u8 mode = evt->mode;
+    __u8 kind = evt->kind;
+    __u64 latency_ns = evt->latency_ns;
+    __u32 outer_dst_ip = evt->outer_dst_ip;
     json_object *root = json_object_new_object();
     char endpoint[16];
     format_ipv4(outer_dst_ip, endpoint, sizeof(endpoint));
@@ -640,6 +652,11 @@ static void emit_latency_json(__u32 teid, __u8 mode, __u8 kind, __u64 latency_ns
     add_common_event_fields(root, teid, mode);
     json_object_object_add(root, "latency_ns", json_object_new_int64((int64_t)latency_ns));
     json_object_object_add(root, "kind", json_object_new_string(latency_kind_name(kind)));
+    if (sample_times) {
+        json_object_object_add(root, "sent_ns", json_object_new_int64((int64_t)evt->sent_ns));
+        json_object_object_add(root, "acked_ns", json_object_new_int64((int64_t)evt->acked_ns));
+        json_object_object_add(root, "ack", json_object_new_int64((int64_t)evt->ack));
+    }
     send_json_to_exporter(root);
     json_object_put(root);
 }
@@ -804,7 +821,7 @@ static void handle_latency_event(void *ctx, int cpu, void *data, __u32 size) {
     (void)ctx; (void)cpu; (void)size;
 
     const struct latency_event_t *evt = data;
-    emit_latency_json(evt->teid, evt->mode, evt->kind, evt->latency_ns, evt->outer_dst_ip);
+    emit_latency_json(evt);
 }
 
 static void handle_flow_event(void *ctx, int cpu, void *data, __u32 size) {
@@ -1228,6 +1245,10 @@ int main(int argc, char **argv) {
             keyed_lookup = 1;
         } else if (strcmp(argv[argi], "--epoll-reader") == 0) {
             epoll_reader = 1;
+        } else if (strcmp(argv[argi], "--entry-timestamp") == 0) {
+            entry_timestamp = 1;
+        } else if (strcmp(argv[argi], "--sample-times") == 0) {
+            sample_times = 1;
         } else if (strcmp(argv[argi], "--lean-events") == 0) {
             no_teid_flow_events = keyed_lookup = epoll_reader = 1;
         } else if (strcmp(argv[argi], "--packet-correlation") == 0 ||
@@ -1310,6 +1331,7 @@ int main(int argc, char **argv) {
         cfg.role = probe_role;
         cfg.filter_tunnels = filter_tunnels;
         cfg.no_teid_flow_events = no_teid_flow_events;
+        cfg.entry_timestamp = entry_timestamp;
         if (bpf_map_update_elem(map_fd_latency_config, &config_key, &cfg, BPF_ANY) != 0) {
             fprintf(stderr, "Failed to set latency config\n");
             cleanup();

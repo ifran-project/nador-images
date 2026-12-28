@@ -44,7 +44,8 @@ struct latency_config_t {
     __u8 role;
     __u8 filter_tunnels;
     __u8 no_teid_flow_events;  /* no per-packet TEID and flow events (they only feed debug output) */
-    __u8 reserved[3];
+    __u8 entry_timestamp;      /* one timestamp per packet, taken when the TC program starts */
+    __u8 reserved[2];
 };
 
 struct latency_tunnel_key {
@@ -89,6 +90,7 @@ struct latency_event_t {
     __u8  mode;
     __u8  kind;
     __u16 reserved;
+    __u32 ack;  /* TCP: the ACK number that closed the sample (data end sequence); ICMP: the echo sequence */
 };
 
 #define MAX_PACKET_DUMP_LEN 128

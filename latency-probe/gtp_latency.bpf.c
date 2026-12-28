@@ -194,6 +194,20 @@ static __always_inline int teid_flow_events_off(void)
     return cfg && cfg->no_teid_flow_events;
 }
 
+static __always_inline int entry_timestamp_on(void)
+{
+    __u32 key = 0;
+    struct latency_config_t *cfg = bpf_map_lookup_elem(&latency_config_map, &key);
+
+    return cfg && cfg->entry_timestamp;
+}
+
+/* The packet's time for RTT samples: taken when the program started (--entry-timestamp), else now. */
+static __always_inline __u64 packet_time(__u64 entry_ns)
+{
+    return entry_ns ? entry_ns : bpf_ktime_get_ns();
+}
+
 static __always_inline __u8 get_probe_role(void)
 {
     __u32 key = 0;
@@ -233,7 +247,8 @@ static __always_inline void emit_latency_event(
     __u64 sent_ns,
     __u64 acked_ns,
     __u8 mode,
-    __u8 kind)
+    __u8 kind,
+    __u32 ack)
 {
     struct latency_event_t latency_evt = {};
     struct iphdr outer_ip = {};
@@ -247,6 +262,7 @@ static __always_inline void emit_latency_event(
     latency_evt.acked_ns = acked_ns;
     latency_evt.mode = mode;
     latency_evt.kind = kind;
+    latency_evt.ack = ack;
 
     bpf_perf_event_output(skb, &latency_events, BPF_F_CURRENT_CPU, &latency_evt, sizeof(latency_evt));
 }
@@ -455,7 +471,8 @@ static __noinline void parse_inner_ipv4_flow(
     struct __sk_buff *skb,
     int offset,
     __u32 teid,
-    __u8 direction)
+    __u8 direction,
+    __u64 entry_ns)
 {
     __u8 maybe_ip_header = 0;
     if (bpf_skb_load_bytes(skb, offset, &maybe_ip_header, 1) < 0)
@@ -558,7 +575,7 @@ static __noinline void parse_inner_ipv4_flow(
                     fid.dst_port = evt.dst_port;
                     fid.seq = seq + seq_advance;
 
-                    track.timestamp_ns = bpf_ktime_get_ns();
+                    track.timestamp_ns = packet_time(entry_ns);
                     track.expected_ack = fid.seq;
 
                     bpf_map_update_elem(&core_flow_ts_map, &fid, &track, BPF_ANY);
@@ -585,7 +602,7 @@ static __noinline void parse_inner_ipv4_flow(
 
                     track = bpf_map_lookup_elem(&core_flow_ts_map, &reverse_fid);
                     if (track) {
-                        __u64 now = bpf_ktime_get_ns();
+                        __u64 now = packet_time(entry_ns);
                         /* An ACK released by a retransmission measures the loss recovery, not the path. */
                         __u8 kind = recovery && tcp_recovery_held(recovery, track->expected_ack, track->timestamp_ns)
                                         ? LATENCY_KIND_TCP_RECOVERY
@@ -598,7 +615,8 @@ static __noinline void parse_inner_ipv4_flow(
                             track->timestamp_ns,
                             now,
                             LATENCY_MODE_CORE,
-                            kind);
+                            kind,
+                            track->expected_ack);
                         bpf_map_delete_elem(&core_flow_ts_map, &reverse_fid);
                     }
                     if (recovery)
@@ -617,7 +635,7 @@ static __noinline void parse_inner_ipv4_flow(
                     fid.dst_port = evt.dst_port;
                     fid.seq = seq + seq_advance;
 
-                    track.timestamp_ns = bpf_ktime_get_ns();
+                    track.timestamp_ns = packet_time(entry_ns);
                     track.expected_ack = fid.seq;
 
                     bpf_map_update_elem(&ran_flow_ts_map, &fid, &track, BPF_ANY);
@@ -644,7 +662,7 @@ static __noinline void parse_inner_ipv4_flow(
 
                     track = bpf_map_lookup_elem(&ran_flow_ts_map, &reverse_fid);
                     if (track) {
-                        __u64 now = bpf_ktime_get_ns();
+                        __u64 now = packet_time(entry_ns);
                         /* An ACK released by a retransmission measures the loss recovery, not the path. */
                         __u8 kind = recovery && tcp_recovery_held(recovery, track->expected_ack, track->timestamp_ns)
                                         ? LATENCY_KIND_TCP_RECOVERY
@@ -657,7 +675,8 @@ static __noinline void parse_inner_ipv4_flow(
                             track->timestamp_ns,
                             now,
                             LATENCY_MODE_RAN,
-                            kind);
+                            kind,
+                            track->expected_ack);
                         bpf_map_delete_elem(&ran_flow_ts_map, &reverse_fid);
                     }
                     if (recovery)
@@ -720,7 +739,7 @@ static __noinline void parse_inner_ipv4_flow(
             if (mode_enabled(configured_mode, LATENCY_MODE_CORE)) {
                 if (logical_uplink && icmp.type == 8) {
                     struct icmp_id_t key = {};
-                    __u64 now = bpf_ktime_get_ns();
+                    __u64 now = packet_time(entry_ns);
 
                     key.src_ip = inner_iph.saddr;
                     key.dst_ip = inner_iph.daddr;
@@ -743,7 +762,7 @@ static __noinline void parse_inner_ipv4_flow(
 
                     start = bpf_map_lookup_elem(&core_icmp_ts_map, &reverse_key);
                     if (start) {
-                        __u64 now = bpf_ktime_get_ns();
+                        __u64 now = packet_time(entry_ns);
 
                         emit_latency_event(
                             skb,
@@ -752,7 +771,8 @@ static __noinline void parse_inner_ipv4_flow(
                             *start,
                             now,
                             LATENCY_MODE_CORE,
-                            LATENCY_KIND_ICMP_ECHO);
+                            LATENCY_KIND_ICMP_ECHO,
+                            icmp_sequence);
                         emit_icmp_debug_event(
                             skb, teid, inner_iph.saddr, inner_iph.daddr,
                             icmp_id, icmp_sequence, direction, LATENCY_MODE_CORE,
@@ -770,7 +790,7 @@ static __noinline void parse_inner_ipv4_flow(
             if (mode_enabled(configured_mode, LATENCY_MODE_RAN)) {
                 if (logical_downlink && icmp.type == 8) {
                     struct icmp_id_t key = {};
-                    __u64 now = bpf_ktime_get_ns();
+                    __u64 now = packet_time(entry_ns);
 
                     key.src_ip = inner_iph.saddr;
                     key.dst_ip = inner_iph.daddr;
@@ -793,7 +813,7 @@ static __noinline void parse_inner_ipv4_flow(
 
                     start = bpf_map_lookup_elem(&ran_icmp_ts_map, &reverse_key);
                     if (start) {
-                        __u64 now = bpf_ktime_get_ns();
+                        __u64 now = packet_time(entry_ns);
 
                         emit_latency_event(
                             skb,
@@ -802,7 +822,8 @@ static __noinline void parse_inner_ipv4_flow(
                             *start,
                             now,
                             LATENCY_MODE_RAN,
-                            LATENCY_KIND_ICMP_ECHO);
+                            LATENCY_KIND_ICMP_ECHO,
+                            icmp_sequence);
                         emit_icmp_debug_event(
                             skb, teid, inner_iph.saddr, inner_iph.daddr,
                             icmp_id, icmp_sequence, direction, LATENCY_MODE_RAN,
@@ -825,6 +846,7 @@ static __noinline void parse_inner_ipv4_flow(
 
 SEC("tc")
 int tc_gtp_teid_ingress(struct __sk_buff *skb) {
+    __u64 entry_ns = entry_timestamp_on() ? bpf_ktime_get_ns() : 0;
     __be32 outer_dst_ip = 0;
     if (!is_gtp_packet(skb, &outer_dst_ip))
         return TC_ACT_PIPE;
@@ -855,12 +877,13 @@ int tc_gtp_teid_ingress(struct __sk_buff *skb) {
     if (!teid_flow_events_off())
         bpf_perf_event_output(skb, &teid_events, BPF_F_CURRENT_CPU, &evt, sizeof(evt));
 
-    parse_inner_ipv4_flow(skb, payload_offset, teid, 0);
+    parse_inner_ipv4_flow(skb, payload_offset, teid, 0, entry_ns);
     return TC_ACT_PIPE;
 }
 
 SEC("tc")
 int tc_gtp_teid_egress(struct __sk_buff *skb) {
+    __u64 entry_ns = entry_timestamp_on() ? bpf_ktime_get_ns() : 0;
     __be32 outer_dst_ip = 0;
     if (!is_gtp_packet(skb, &outer_dst_ip))
         return TC_ACT_PIPE;
@@ -891,7 +914,7 @@ int tc_gtp_teid_egress(struct __sk_buff *skb) {
     if (!teid_flow_events_off())
         bpf_perf_event_output(skb, &teid_events, BPF_F_CURRENT_CPU, &evt, sizeof(evt));
 
-    parse_inner_ipv4_flow(skb, payload_offset, teid, 1);
+    parse_inner_ipv4_flow(skb, payload_offset, teid, 1, entry_ns);
     return TC_ACT_PIPE;
 }
 
