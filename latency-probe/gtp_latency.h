@@ -45,7 +45,10 @@ struct latency_config_t {
     __u8 filter_tunnels;
     __u8 no_teid_flow_events;  /* no per-packet TEID and flow events (they only feed debug output) */
     __u8 entry_timestamp;      /* one timestamp per packet, taken when the TC program starts */
-    __u8 reserved[2];
+    __u8 sampling;             /* 1: latency events through latency_ring, sampled as it fills; 2: also keep spikes;
+                                  3: random, per-tunnel probabilities set by the loader for a budget (see
+                                  tunnel_probability) */
+    __u8 reserved[1];
 };
 
 struct latency_tunnel_key {
@@ -89,8 +92,28 @@ struct latency_event_t {
     __u64 acked_ns;
     __u8  mode;
     __u8  kind;
-    __u16 reserved;
+    __u16 weight;  /* --sampling: how many samples this one stands for (itself and those skipped before it) */
     __u32 ack;  /* TCP: the ACK number that closed the sample (data end sequence); ICMP: the echo sequence */
+    __u8  spike;   /* --sampling: kept as a spike (above its tunnel's smoothed RTT + 4 x variation) */
+    __u8  pad[3];
+    __u32 probability;  /* --sampling-budget: the probability it was kept with, out of 2^32 - 1 (weight = 1 / p) */
+};
+
+/* --sampling-budget, per tunnel: RTT samples seen and sent since the start (the loader reads their changes) */
+struct tunnel_counts_t {
+    __u64 seen;
+    __u64 sent;
+};
+
+/* --sampling, per tunnel: TCP's smoothed RTT and variation (gains 1/8 and 1/4), and the current window's counts */
+struct tunnel_sampling_t {
+    __u64 srtt_ns;
+    __u64 rttvar_ns;
+    __u64 window_start_ns;
+    __u32 seen;     /* samples in the window */
+    __u32 spikes;   /* spikes sent in the window */
+    __u32 skipped;  /* samples not sent since the last one sent (not a spike): the next one stands for them */
+    __u32 pad;
 };
 
 #define MAX_PACKET_DUMP_LEN 128

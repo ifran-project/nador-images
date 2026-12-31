@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <signal.h>
+#include <errno.h>
 #include <unistd.h>
 #include <string.h>
 #include <strings.h>
@@ -66,6 +67,36 @@ static __u8 epoll_reader = 0;
  *   number (ICMP: echo sequence), so its samples can be paired with captured packets one by one. */
 static __u8 entry_timestamp = 0;
 static __u8 sample_times = 0;
+/* Export cost (2026-12-29: one socket per record and one wakeup per event took most of the loader's time):
+ * --batch-export: one socket kept open, records joined by newlines into datagrams of up to EXPORT_BATCH_BYTES,
+ *   sent when full and once per read loop (the exporter splits them);
+ * --poll-interval-us N: read every buffer, then sleep N us, instead of waiting for a wakeup per event. */
+#define EXPORT_BATCH_BYTES 32768
+static __u8 batch_export = 0;
+/* --sampling: latency events through one BPF ring buffer whose fill level drives the kernel's sampling (all samples
+ * while under a quarter full; above, each tunnel's first sample per 100 ms and 1 in N of the rest, N = 2, 8 or 32
+ * as it fills); each record then carries its weight (itself and the samples skipped before it). Read by the polling
+ * loop (1 ms unless --poll-interval-us). A sample the full ring refuses is counted as a lost latency event.
+ * --sampling-spikes: --sampling that also sends each tunnel's spikes (above its smoothed RTT + 4 x variation, up to
+ *   4 per 100 ms) with the flag "spike". */
+static __u8 sampling = 0;
+/* --sampling-budget N --sampling-policy adaptive|fair: random sampling held to N latency samples per second, the
+ * probabilities set every 100 ms by update_sampling_budget. adaptive: one probability for every tunnel, budget /
+ * predicted samples (Estan et al., "Building a better NetFlow", SIGCOMM 2004; Choi, Park and Zhang, ICC 2003). fair:
+ * one per tunnel, min(1, c / predicted samples of the tunnel), c the level that spends the budget (max-min fair
+ * shares): quiet tunnels keep every sample. A new tunnel gets the common probability until it has a prediction.
+ * The budget behind both is corrected by what was sent (x 1/2 to 2 per window, within 1/4 to 4 budgets). Each
+ * sample carries 1 / p as its weight. Implies the ring buffer reader. */
+#define BUDGET_WINDOW_NS 100000000ULL
+#define BUDGET_TUNNELS 8192  /* open-addressing table of the tunnels' counts, twice tunnel_counts' size */
+static long sampling_budget = 0;
+static int sampling_fair = 0;static struct ring_buffer *rb_latency = NULL;
+static int map_fd_ring_lost = -1;
+static __u64 ring_lost_reported = 0;
+static long poll_interval_us = 0;
+static int export_fd = -1;
+static char export_batch[EXPORT_BATCH_BYTES];
+static size_t export_used = 0;
 
 struct count_option_t {
     const char *name;
@@ -576,7 +607,44 @@ static void add_common_event_fields(json_object *root, __u32 teid, __u8 mode) {
     json_object_object_add(root, "mode", json_object_new_string(latency_mode_name(mode)));
 }
 
+static void send_export_datagram(const char *payload, size_t length) {
+    if (export_fd < 0) {
+        struct sockaddr_un addr = {.sun_family = AF_UNIX};
+        strncpy(addr.sun_path, "/tmp/gtp_latency.sock", sizeof(addr.sun_path) - 1);
+        export_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+        if (export_fd >= 0 && connect(export_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+            close(export_fd);
+            export_fd = -1;
+        }
+    }
+    if (export_fd >= 0 && send(export_fd, payload, length, 0) < 0 && errno != EAGAIN) {
+        close(export_fd);  /* the exporter restarted: connect again on the next datagram */
+        export_fd = -1;
+    }
+}
+
+static void flush_export_batch(void) {
+    if (export_used > 0)
+        send_export_datagram(export_batch, export_used);
+    export_used = 0;
+}
+
 static void send_json_to_exporter(json_object *root) {
+    if (batch_export) {
+        size_t length = 0;
+        const char *payload = json_object_to_json_string_length(root, JSON_C_TO_STRING_PLAIN, &length);
+        if (export_used + length + 1 > sizeof(export_batch))
+            flush_export_batch();
+        if (length + 1 > sizeof(export_batch)) {
+            send_export_datagram(payload, length);
+            return;
+        }
+        if (export_used > 0)
+            export_batch[export_used++] = '\n';
+        memcpy(export_batch + export_used, payload, length);
+        export_used += length;
+        return;
+    }
     int sock = socket(AF_UNIX, SOCK_DGRAM, 0);
     if (sock >= 0) {
         struct sockaddr_un addr;
@@ -652,6 +720,14 @@ static void emit_latency_json(const struct latency_event_t *evt) {
     add_common_event_fields(root, teid, mode);
     json_object_object_add(root, "latency_ns", json_object_new_int64((int64_t)latency_ns));
     json_object_object_add(root, "kind", json_object_new_string(latency_kind_name(kind)));
+    if (sampling == 3) {
+        double probability = evt->probability / 4294967295.0;
+        json_object_object_add(root, "probability", json_object_new_double(probability));
+        json_object_object_add(root, "weight", json_object_new_double(probability > 0 ? 1.0 / probability : 0));
+    } else if (sampling) {
+        json_object_object_add(root, "weight", json_object_new_int((int)evt->weight));
+        json_object_object_add(root, "spike", json_object_new_int((int)evt->spike));
+    }
     if (sample_times) {
         json_object_object_add(root, "sent_ns", json_object_new_int64((int64_t)evt->sent_ns));
         json_object_object_add(root, "acked_ns", json_object_new_int64((int64_t)evt->acked_ns));
@@ -815,6 +891,131 @@ static void emit_packet_rtt_sample_json(const struct tcp_corr_sample_t *sample, 
 
     send_json_to_packet_collector(root);
     json_object_put(root);
+}
+
+struct tunnel_rate_t {
+    __u32 teid;
+    int used;
+    __u64 seen;
+    __u64 sent;
+    double predicted;  /* samples per window, moving average with gain 1/8 */
+};
+
+static struct tunnel_rate_t tunnel_rates[BUDGET_TUNNELS];
+static __u64 budget_window_start_ns = 0;
+static double budget_target = 0;  /* the budget per window, corrected by what was sent */
+
+static struct tunnel_rate_t *tunnel_rate(__u32 teid) {
+    for (__u32 i = 0; i < BUDGET_TUNNELS; i++) {
+        struct tunnel_rate_t *entry = &tunnel_rates[(teid * 2654435761u + i) % BUDGET_TUNNELS];
+        if (!entry->used || entry->teid == teid) {
+            if (!entry->used)
+                *entry = (struct tunnel_rate_t){.teid = teid, .used = 1, .predicted = -1};
+            return entry;
+        }
+    }
+    return NULL;
+}
+
+static int compare_doubles(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+/* The level c such that the sum of min(rate, c) is the budget; a large value if every rate fits. */
+static double water_level(double *rates, int count, double budget) {
+    qsort(rates, (size_t)count, sizeof(*rates), compare_doubles);
+    for (int i = 0; i < count; i++) {
+        if (rates[i] * (count - i) > budget)
+            return budget / (count - i);
+        budget -= rates[i];
+    }
+    return 1e18;
+}
+
+/* Every 100 ms: each tunnel's samples in the window, their moving average, then the probabilities. */
+static void update_sampling_budget(void) {
+    static double rates[BUDGET_TUNNELS];
+    __u64 now = monotonic_time_ns();
+    if (budget_window_start_ns == 0) {
+        budget_window_start_ns = now;
+        budget_target = sampling_budget * (BUDGET_WINDOW_NS / 1e9);
+        return;
+    }
+    if (now - budget_window_start_ns < BUDGET_WINDOW_NS)
+        return;
+    double window_budget = sampling_budget * ((now - budget_window_start_ns) / 1e9);
+    budget_window_start_ns = now;
+
+    int counts_fd = bpf_map__fd(skel->maps.tunnel_counts);
+    int probability_fd = bpf_map__fd(skel->maps.tunnel_probability);
+    __u32 key, next, *previous = NULL;
+    double total = 0, sent = 0;
+    int count = 0;
+    while (count < BUDGET_TUNNELS / 2 && bpf_map_get_next_key(counts_fd, previous, &next) == 0) {
+        struct tunnel_counts_t counts;
+        key = next;
+        previous = &key;
+        struct tunnel_rate_t *rate = tunnel_rate(key);
+        if (!rate || bpf_map_lookup_elem(counts_fd, &key, &counts) != 0)
+            continue;
+        double seen = (double)(counts.seen - rate->seen);
+        sent += (double)(counts.sent - rate->sent);
+        rate->seen = counts.seen;
+        rate->sent = counts.sent;
+        rate->predicted = rate->predicted < 0 ? seen : rate->predicted + (seen - rate->predicted) / 8;
+        total += rate->predicted;
+        rates[count++] = rate->predicted;
+    }
+    if (sent > 0) {
+        double correction = window_budget / sent;
+        budget_target *= correction < 0.5 ? 0.5 : correction > 2 ? 2 : correction;
+    }
+    if (budget_target > 4 * window_budget)
+        budget_target = 4 * window_budget;
+    if (budget_target < window_budget / 4)
+        budget_target = window_budget / 4;
+    double level = sampling_fair ? water_level(rates, count, budget_target) : 0;
+    double common = total > budget_target ? budget_target / total : 1;
+    __u32 zero = 0, common_threshold = common >= 1 ? 0xffffffff : (__u32)(common * 4294967295.0) | 1;
+    bpf_map_update_elem(bpf_map__fd(skel->maps.default_probability), &zero, &common_threshold, BPF_ANY);
+
+    previous = NULL;
+    while (bpf_map_get_next_key(counts_fd, previous, &next) == 0) {
+        key = next;
+        previous = &key;
+        struct tunnel_rate_t *rate = tunnel_rate(key);
+        if (!rate || rate->predicted < 0)
+            continue;
+        double p = sampling_fair ? (rate->predicted > level ? level / rate->predicted : 1) : common;
+        __u32 threshold = p >= 1 ? 0xffffffff : (__u32)(p * 4294967295.0);
+        if (threshold == 0)
+            threshold = 1;
+        bpf_map_update_elem(probability_fd, &key, &threshold, BPF_ANY);
+    }
+}
+
+static int handle_ring_latency_event(void *ctx, void *data, size_t size) {
+    (void)ctx; (void)size;
+    emit_latency_json((const struct latency_event_t *)data);
+    return 0;
+}
+
+/* --sampling: events the full ring buffer refused, summed over CPUs, reported as they grow (stream "latency"). */
+static void report_ring_lost(void) {
+    int cpus = libbpf_num_possible_cpus();
+    __u64 values[cpus > 0 ? cpus : 1];
+    __u32 key = 0;
+    __u64 total = 0;
+
+    if (map_fd_ring_lost < 0 || cpus <= 0 || bpf_map_lookup_elem(map_fd_ring_lost, &key, values) != 0)
+        return;
+    for (int i = 0; i < cpus; i++)
+        total += values[i];
+    if (total > ring_lost_reported) {
+        emit_lost_json("latency", total - ring_lost_reported);
+        ring_lost_reported = total;
+    }
 }
 
 static void handle_latency_event(void *ctx, int cpu, void *data, __u32 size) {
@@ -1249,6 +1450,33 @@ int main(int argc, char **argv) {
             entry_timestamp = 1;
         } else if (strcmp(argv[argi], "--sample-times") == 0) {
             sample_times = 1;
+        } else if (strcmp(argv[argi], "--sampling") == 0) {
+            sampling = sampling ? sampling : 1;
+        } else if (strcmp(argv[argi], "--sampling-spikes") == 0) {
+            sampling = 2;
+        } else if (strcmp(argv[argi], "--sampling-budget") == 0 && argi + 1 < argc) {
+            sampling = 3;
+            sampling_budget = parse_count(argv[++argi], 100000000);
+            if (sampling_budget < 0) {
+                fprintf(stderr, "--sampling-budget must be 1 to 100000000 samples per second\n");
+                return 1;
+            }
+        } else if (strcmp(argv[argi], "--sampling-policy") == 0 && argi + 1 < argc) {
+            argi++;
+            if (strcmp(argv[argi], "fair") == 0) {
+                sampling_fair = 1;
+            } else if (strcmp(argv[argi], "adaptive") != 0) {
+                fprintf(stderr, "--sampling-policy must be adaptive or fair\n");
+                return 1;
+            }
+        } else if (strcmp(argv[argi], "--batch-export") == 0) {
+            batch_export = 1;
+        } else if (strcmp(argv[argi], "--poll-interval-us") == 0 && argi + 1 < argc) {
+            poll_interval_us = strtol(argv[++argi], NULL, 10);
+            if (poll_interval_us <= 0 || poll_interval_us > 1000000) {
+                fprintf(stderr, "--poll-interval-us must be 1 to 1000000\n");
+                return 1;
+            }
         } else if (strcmp(argv[argi], "--lean-events") == 0) {
             no_teid_flow_events = keyed_lookup = epoll_reader = 1;
         } else if (strcmp(argv[argi], "--packet-correlation") == 0 ||
@@ -1305,6 +1533,8 @@ int main(int argc, char **argv) {
         fprintf(stderr, "Failed to open BPF skeleton\n");
         return 1;
     }
+    if (!sampling)  /* unused: the smallest ring buffer */
+        bpf_map__set_max_entries(skel->maps.latency_ring, (__u32)sysconf(_SC_PAGESIZE));
     if (set_map_sizes(map_size_options, map_size_count) || gtp_latency_bpf__load(skel)) {
         fprintf(stderr, "Failed to load BPF skeleton\n");
         gtp_latency_bpf__destroy(skel);
@@ -1332,6 +1562,7 @@ int main(int argc, char **argv) {
         cfg.filter_tunnels = filter_tunnels;
         cfg.no_teid_flow_events = no_teid_flow_events;
         cfg.entry_timestamp = entry_timestamp;
+        cfg.sampling = sampling;
         if (bpf_map_update_elem(map_fd_latency_config, &config_key, &cfg, BPF_ANY) != 0) {
             fprintf(stderr, "Failed to set latency config\n");
             cleanup();
@@ -1463,12 +1694,42 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (sampling) {
+        rb_latency = ring_buffer__new(bpf_map__fd(skel->maps.latency_ring), handle_ring_latency_event, NULL, NULL);
+        map_fd_ring_lost = bpf_map__fd(skel->maps.latency_ring_lost);
+        if (!rb_latency) {
+            fprintf(stderr, "Failed to open the latency ring buffer\n");
+            cleanup();
+            return 1;
+        }
+        if (poll_interval_us == 0)  /* the ring buffer is read by the polling loop */
+            poll_interval_us = 1000;
+    }
+
     printf("Monitoring GTP TEID + latency + flow on %s in %s mode as %s%s%s...\n",
            iface, latency_mode_name(latency_mode), probe_role_name(probe_role),
            debug_match ? " with match debug" : "",
            packet_correlation ? " with same-packet RTT forwarding" : "");
 
-    if (epoll_reader) {
+    if (poll_interval_us > 0) {
+        struct perf_buffer *buffers[] = {pb_latency, pb_teid, pb_flow, pb_tcp_observation, pb_icmp_debug};
+        int count = pb_icmp_debug ? 5 : 4;
+        while (!exiting) {
+            for (int i = 0; i < count; i++)
+                perf_buffer__consume(buffers[i]);
+            if (rb_latency) {
+                ring_buffer__consume(rb_latency);
+                report_ring_lost();
+            }
+            if (sampling == 3)
+                update_sampling_budget();
+            flush_export_batch();
+            flush_tcp_corr_metrics(0);
+            if (keyed_lookup)
+                sweep_tcp_corr_flows();
+            usleep((useconds_t)poll_interval_us);
+        }
+    } else if (epoll_reader) {
         /* One wait over every buffer: a busy buffer is read as soon as it has data, never behind the timeout of
          * an empty one. */
         struct perf_buffer *buffers[] = {pb_latency, pb_teid, pb_flow, pb_tcp_observation, pb_icmp_debug};
@@ -1492,6 +1753,7 @@ int main(int argc, char **argv) {
             int n = epoll_wait(epoll_fd, ready, 8, (int)poll_timeout_ms);
             for (int i = 0; i < n; i++)
                 perf_buffer__consume(buffers[ready[i].data.u32]);
+            flush_export_batch();
             flush_tcp_corr_metrics(0);
             if (keyed_lookup)
                 sweep_tcp_corr_flows();
@@ -1505,6 +1767,7 @@ int main(int argc, char **argv) {
             perf_buffer__poll(pb_tcp_observation, poll_timeout_ms);
             if (pb_icmp_debug)
                 perf_buffer__poll(pb_icmp_debug, poll_timeout_ms);
+            flush_export_batch();
             flush_tcp_corr_metrics(0);
             if (keyed_lookup)
                 sweep_tcp_corr_flows();
@@ -1512,6 +1775,8 @@ int main(int argc, char **argv) {
     }
 
     flush_tcp_corr_metrics(1);
+    flush_export_batch();
+    ring_buffer__free(rb_latency);
     cleanup();
     return 0;
 }

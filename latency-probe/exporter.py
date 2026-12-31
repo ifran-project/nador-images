@@ -296,6 +296,10 @@ def normalize_debug_action(action):
 
 def observe_latency_event(evt):
     latency_value = int(evt["latency_ns"])
+    # --sampling: a sample stands for itself and the samples skipped before it on its tunnel; --sampling-budget:
+    # 1 / the probability it was kept with (a histogram takes whole observations: rounded there)
+    weight = float(evt.get("weight", 1))
+    repeats = max(1, round(weight))
     labels = labels_for_event(evt)
     if labels["kind"] == "tcp_recovery":
         # Loss recovery, not a round-trip time: kept out of the latency metrics (tcp_recovery.h)
@@ -304,11 +308,13 @@ def observe_latency_event(evt):
     label_tuple = tuple(labels[name] for name in LABEL_NAMES)
     latency_cache[label_tuple] = latency_value
     with latency_median_lock:
-        latency_median_samples.setdefault(label_tuple, []).append(latency_value)
+        latency_median_samples.setdefault(label_tuple, []).extend([latency_value] * repeats)
     latency_ns.labels(**labels).set(latency_value)
 
-    latency_events_total.labels(**labels).inc()
-    latency_observed_ns.labels(**labels).observe(latency_value)
+    latency_events_total.labels(**labels).inc(weight)
+    histogram = latency_observed_ns.labels(**labels)
+    for _ in range(repeats):
+        histogram.observe(latency_value)
 
 
 def observe_debug_event(evt):
@@ -420,24 +426,30 @@ def listen_on_socket():
         sock.bind(SOCKET_PATH)
     print(f"[exporter] Listening on {SOCKET_PATH}")
     while True:
-        data, _ = sock.recvfrom(1024)
-        try:
-            evt = json.loads(data.decode("utf-8"))
-            event_type = label_value(evt.get("event_type", "latency"))
-            if event_type == "latency_debug":
-                observe_debug_event(evt)
-            elif event_type == "latency_lost":
-                observe_lost_event(evt)
-            elif event_type == "tcp_corr_stats":
-                observe_tcp_corr_stats_event(evt)
-            elif event_type == "tcp_path_signal":
-                observe_tcp_path_signal(evt)
-            elif event_type == "tcp_rtt_variation":
-                observe_tcp_rtt_variation(evt)
-            else:
-                observe_latency_event(evt)
-        except Exception as e:
-            print("bad payload:", e)
+        data, _ = sock.recvfrom(65536)
+        for line in data.split(b"\n"):  # the loader may batch records (--batch-export)
+            observe_record(line)
+
+
+def observe_record(data):
+    try:
+        evt = json.loads(data.decode("utf-8"))
+        event_type = label_value(evt.get("event_type", "latency"))
+        if event_type == "latency_debug":
+            observe_debug_event(evt)
+        elif event_type == "latency_lost":
+            observe_lost_event(evt)
+        elif event_type == "tcp_corr_stats":
+            observe_tcp_corr_stats_event(evt)
+        elif event_type == "tcp_path_signal":
+            observe_tcp_path_signal(evt)
+        elif event_type == "tcp_rtt_variation":
+            observe_tcp_rtt_variation(evt)
+        else:
+            observe_latency_event(evt)
+    except Exception as e:
+        print("bad payload:", e)
+
 
 @app.route("/" + args.metrics_path.lstrip("/"))
 def metrics():

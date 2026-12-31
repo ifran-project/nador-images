@@ -128,6 +128,51 @@ struct {
     __uint(max_entries, 128);
 } latency_events SEC(".maps");
 
+/* --sampling: latency events through one ring buffer (its fill level decides the sampling), per-tunnel state, and
+ * the events a full ring buffer refused (per CPU, read by the loader). */
+struct {
+    __uint(type, BPF_MAP_TYPE_RINGBUF);
+    __uint(max_entries, 1 << 20);
+} latency_ring SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(key_size, sizeof(__u32));
+    __uint(value_size, sizeof(struct tunnel_sampling_t));
+    __uint(max_entries, 4096);
+} tunnel_sampling_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __uint(key_size, sizeof(__u32));
+    __uint(value_size, sizeof(__u64));
+    __uint(max_entries, 1);
+} latency_ring_lost SEC(".maps");
+
+/* --sampling-budget: per tunnel, the samples seen and sent (kernel), and the probability to keep one with, out of
+ * 2^32 - 1 (loader, every 100 ms); a tunnel the loader has not set yet gets default_probability. */
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __uint(key_size, sizeof(__u32));
+    __uint(value_size, sizeof(struct tunnel_counts_t));
+    __uint(max_entries, 4096);
+} tunnel_counts SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __uint(key_size, sizeof(__u32));
+    __uint(value_size, sizeof(__u32));
+    __uint(max_entries, 4096);
+} tunnel_probability SEC(".maps");
+
+/* --sampling-budget: the probability for a tunnel the loader has not set yet (the common one; 1 at the start) */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(key_size, sizeof(__u32));
+    __uint(value_size, sizeof(__u32));
+    __uint(max_entries, 1);
+} default_probability SEC(".maps");
+
 struct {
     __uint(type, BPF_MAP_TYPE_PERF_EVENT_ARRAY);
     __uint(key_size, sizeof(__u32));
@@ -208,6 +253,99 @@ static __always_inline __u64 packet_time(__u64 entry_ns)
     return entry_ns ? entry_ns : bpf_ktime_get_ns();
 }
 
+static __always_inline __u8 sampling_mode(void)
+{
+    __u32 key = 0;
+    struct latency_config_t *cfg = bpf_map_lookup_elem(&latency_config_map, &key);
+
+    return cfg ? cfg->sampling : 0;
+}
+
+#define SAMPLING_WINDOW_NS 100000000ULL  /* per-tunnel windows of 100 ms */
+#define SAMPLING_MINIMUM 1               /* a tunnel's first samples of each window are always sent */
+#define SPIKE_CAP 4                      /* at most this many spikes per tunnel and window are sent as spikes */
+#define SPIKE_K 4                        /* spike: RTT > smoothed RTT + max(K x variation, SPIKE_MARGIN_NS) */
+#define SPIKE_MARGIN_NS 50000ULL
+
+/*
+ * --sampling: whether to send this sample, and what it stands for. While the ring buffer is under a quarter full,
+ * every sample is sent. Above, each tunnel still sends its first samples of each 100 ms window and its spikes (up to
+ * SPIKE_CAP per window), then 1 in N of the rest, N = 2, 8 or 32 as the buffer fills; a sent sample carries as weight
+ * itself plus the samples skipped before it, so weighted statistics stand for every sample. The smoothed RTT and
+ * variation are updated on every sample, sent or not; a spike moves them no further than the threshold. Without
+ * --sampling-spikes (sampling == 1), spikes are not kept apart: plain adaptive 1 in N with weights.
+ */
+static __always_inline int sample_decision(__u32 teid, __u64 rtt, __u64 now, int keep_spikes, __u16 *weight,
+                                           __u8 *spike)
+{
+    struct tunnel_sampling_t *state = bpf_map_lookup_elem(&tunnel_sampling_map, &teid);
+    if (!state) {
+        struct tunnel_sampling_t fresh = {.srtt_ns = rtt, .rttvar_ns = rtt / 2, .window_start_ns = now, .seen = 1};
+        bpf_map_update_elem(&tunnel_sampling_map, &teid, &fresh, BPF_ANY);
+        return 1;
+    }
+    __u64 margin = state->rttvar_ns * SPIKE_K;
+    if (margin < SPIKE_MARGIN_NS)
+        margin = SPIKE_MARGIN_NS;
+    __u64 threshold = state->srtt_ns + margin;
+    int is_spike = rtt > threshold;
+    __u64 seen_rtt = is_spike ? threshold : rtt;
+    __u64 deviation = seen_rtt > state->srtt_ns ? seen_rtt - state->srtt_ns : state->srtt_ns - seen_rtt;
+    state->rttvar_ns = state->rttvar_ns - state->rttvar_ns / 4 + deviation / 4;
+    state->srtt_ns = state->srtt_ns - state->srtt_ns / 8 + seen_rtt / 8;
+
+    if (now - state->window_start_ns > SAMPLING_WINDOW_NS) {
+        state->window_start_ns = now;
+        state->seen = 0;
+        state->spikes = 0;
+    }
+    state->seen++;
+
+    __u64 used = bpf_ringbuf_query(&latency_ring, BPF_RB_AVAIL_DATA);
+    __u64 size = bpf_ringbuf_query(&latency_ring, BPF_RB_RING_SIZE);
+    if (used * 4 < size || state->seen <= SAMPLING_MINIMUM) {
+        *weight = (__u16)(state->skipped < 65534 ? state->skipped + 1 : 65535);
+        state->skipped = 0;
+        return 1;
+    }
+    if (keep_spikes && is_spike && state->spikes < SPIKE_CAP) {
+        state->spikes++;
+        *spike = 1;
+        return 1;
+    }
+    __u32 n = used * 2 < size ? 2 : used * 4 < size * 3 ? 8 : 32;
+    if (state->skipped + 1 >= n) {
+        *weight = (__u16)(state->skipped < 65534 ? state->skipped + 1 : 65535);
+        state->skipped = 0;
+        return 1;
+    }
+    state->skipped++;
+    return 0;
+}
+
+/* --sampling-budget: keep the sample with its tunnel's probability (random draw); counts what it saw and sent. */
+static __always_inline int budget_decision(__u32 teid, __u32 *probability)
+{
+    struct tunnel_counts_t *counts = bpf_map_lookup_elem(&tunnel_counts, &teid);
+    if (!counts) {
+        struct tunnel_counts_t fresh = {};
+        bpf_map_update_elem(&tunnel_counts, &teid, &fresh, BPF_NOEXIST);
+        counts = bpf_map_lookup_elem(&tunnel_counts, &teid);
+        if (!counts)
+            return 1;
+    }
+    __sync_fetch_and_add(&counts->seen, 1);
+    __u32 key = 0;
+    __u32 *set = bpf_map_lookup_elem(&tunnel_probability, &teid);
+    if (!set)
+        set = bpf_map_lookup_elem(&default_probability, &key);
+    *probability = set && *set ? *set : 0xffffffff;
+    if (*probability != 0xffffffff && bpf_get_prandom_u32() >= *probability)
+        return 0;
+    __sync_fetch_and_add(&counts->sent, 1);
+    return 1;
+}
+
 static __always_inline __u8 get_probe_role(void)
 {
     __u32 key = 0;
@@ -263,8 +401,26 @@ static __always_inline void emit_latency_event(
     latency_evt.mode = mode;
     latency_evt.kind = kind;
     latency_evt.ack = ack;
+    latency_evt.weight = 1;
 
-    bpf_perf_event_output(skb, &latency_events, BPF_F_CURRENT_CPU, &latency_evt, sizeof(latency_evt));
+    __u8 sampling = sampling_mode();
+    if (!sampling) {
+        bpf_perf_event_output(skb, &latency_events, BPF_F_CURRENT_CPU, &latency_evt, sizeof(latency_evt));
+        return;
+    }
+    latency_evt.probability = 0xffffffff;
+    if (sampling == 3) {
+        if (!budget_decision(teid, &latency_evt.probability))
+            return;
+    } else if (!sample_decision(teid, latency_ns, acked_ns, sampling == 2, &latency_evt.weight, &latency_evt.spike)) {
+        return;
+    }
+    if (bpf_ringbuf_output(&latency_ring, &latency_evt, sizeof(latency_evt), 0) < 0) {
+        __u32 key = 0;
+        __u64 *lost = bpf_map_lookup_elem(&latency_ring_lost, &key);
+        if (lost)
+            (*lost)++;
+    }
 }
 
 static __always_inline void emit_tcp_observation_event(
